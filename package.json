@@ -7,13 +7,13 @@
   "scripts": {
     "dev:server": "python -m uvicorn backend.main:app --host 127.0.0.1 --port 3005 --reload",
     "dev:client": "npm --prefix client run dev",
-    "build": "npm --prefix client run build",
+    "build": "npm --prefix client install && npm --prefix client run build",
     "start": "python -m uvicorn backend.main:app --host 127.0.0.1 --port 3005",
     "test": "python -m pytest tests/test_backend.py -v",
     "typecheck": "npm --prefix client run typecheck"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": "22.x"
   },
   "license": "MIT"
 }
