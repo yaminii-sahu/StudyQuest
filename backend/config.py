@@ -13,13 +13,18 @@ load_dotenv(BASE_DIR / ".env")
 
 class Settings:
     def __init__(self) -> None:
-        self.db_path: str = os.getenv(
-            "STUDYQUEST_DB_PATH", str(BASE_DIR / "data" / "studyquest.db")
+        default_db = (
+            "/tmp/studyquest.db"
+            if os.getenv("VERCEL")
+            else str(BASE_DIR / "data" / "studyquest.db")
         )
+        self.db_path: str = os.getenv("STUDYQUEST_DB_PATH", default_db)
         self.port: int = int(os.getenv("STUDYQUEST_PORT", "3005"))
-        self.app_base_url: str = os.getenv(
-            "APP_BASE_URL", f"http://localhost:{self.port}"
-        ).rstrip("/")
+        vercel_url = os.getenv("VERCEL_URL", "").strip()
+        default_base_url = (
+            f"https://{vercel_url}" if vercel_url else f"http://localhost:{self.port}"
+        )
+        self.app_base_url: str = os.getenv("APP_BASE_URL", default_base_url).rstrip("/")
         self.session_cookie_name: str = os.getenv(
             "STUDYQUEST_SESSION_COOKIE", "sq_session"
         )

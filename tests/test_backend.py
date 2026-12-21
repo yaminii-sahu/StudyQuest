@@ -568,3 +568,48 @@ def test_gemini_status_and_chat_routing(client: TestClient, monkeypatch: pytest.
         out = ollama_client._chat_ollama([{"role": "user", "content": "Hi"}], json_mode=True)
         assert "Gemini" in out
         mock_gem.assert_called_once()
+
+
+def test_pasted_text_and_image_upload_preview(client: TestClient):
+    _signup(client, "Nina", "nina@gmail.com", load_sample=False)
+
+    # Pasted text extraction works locally even without AI
+    tp = client.post(
+        "/api/syllabus/text-preview",
+        json={"raw_text": "Subject: Physics\nUnit 1: Optics\n1. Wave Interference\n2. Diffraction"},
+    )
+    assert tp.status_code == 200
+    assert tp.json()["subjects"][0]["name"] == "Physics"
+
+    # Image upload calls image parser cleanly
+    mocked_img = {
+        "subjects": [
+            {
+                "name": "Chemistry",
+                "subject_code": "CH101",
+                "source_pages": [1],
+                "ambiguous": False,
+                "ambiguity_reason": "",
+                "units": [
+                    {
+                        "number": "1",
+                        "title": "Atomic Structure",
+                        "source_pages": [1],
+                        "ambiguous": False,
+                        "ambiguity_reason": "",
+                        "chapters": [],
+                        "topics": [{"title": "Bohr Model", "source_pages": [1], "ambiguous": False}],
+                    }
+                ],
+            }
+        ],
+        "marking_scheme": [],
+        "exam_pattern_notes": "",
+    }
+    with patch("backend.main.parse_syllabus_image_with_ai", return_value=mocked_img):
+        img_resp = client.post(
+            "/api/syllabus/upload-preview",
+            files={"file": ("notes.png", b"\x89PNG\r\n\x1a\nfake", "image/png")},
+        )
+    assert img_resp.status_code == 200
+    assert img_resp.json()["subjects"][0]["name"] == "Chemistry"

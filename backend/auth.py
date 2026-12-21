@@ -9,7 +9,10 @@ from typing import Any
 import bcrypt
 from fastapi import HTTPException, Request, Response, status
 
-from backend.config import settings
+try:
+    from backend.config import settings
+except ModuleNotFoundError:
+    from config import settings
 
 
 def utc_now_iso() -> str:

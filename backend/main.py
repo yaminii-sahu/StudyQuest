@@ -16,51 +16,100 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend.auth import (
-    clear_session_cookie,
-    consume_auth_token,
-    consume_oauth_state,
-    create_auth_token,
-    create_oauth_state,
-    create_session,
-    delete_session,
-    extract_token,
-    hash_password,
-    invalidate_all_user_sessions,
-    require_user,
-    serialize_user_row,
-    set_session_cookie,
-    utc_now_iso,
-    verify_password,
-)
-from backend.config import settings
-from backend.db import connect, init_schema
-from backend.extractor import (
-    PdfExtractionError,
-    extract_pages_from_upload,
-    extract_text_from_upload,
-    infer_subject_name,
-    parse_marking_scheme_text,
-    parse_pages_deterministically,
-    parse_syllabus_preview,
-)
-from backend.mailer import send_auth_email
-from backend.ollama_client import (
-    OllamaUnavailableError,
-    ask_doubt_assistant,
-    check_ollama_status,
-    generate_chapter_quiz,
-    generate_exam_notes,
-    parse_syllabus_pages_with_ai,
-)
-from backend.sample_data import load_sample_data_for_user
-from backend.scheduler import (
-    add_days_iso,
-    build_replan_summary,
-    diff_days_iso,
-    generate_schedule,
-    local_today_iso,
-)
+try:
+    from backend.auth import (
+        clear_session_cookie,
+        consume_auth_token,
+        consume_oauth_state,
+        create_auth_token,
+        create_oauth_state,
+        create_session,
+        delete_session,
+        extract_token,
+        hash_password,
+        invalidate_all_user_sessions,
+        require_user,
+        serialize_user_row,
+        set_session_cookie,
+        utc_now_iso,
+        verify_password,
+    )
+    from backend.config import settings
+    from backend.db import connect, init_schema
+    from backend.extractor import (
+        PdfExtractionError,
+        extract_pages_from_upload,
+        extract_text_from_upload,
+        infer_subject_name,
+        parse_marking_scheme_text,
+        parse_pages_deterministically,
+        parse_syllabus_preview,
+    )
+    from backend.mailer import send_auth_email
+    from backend.ollama_client import (
+        OllamaUnavailableError,
+        ask_doubt_assistant,
+        check_ollama_status,
+        generate_chapter_quiz,
+        generate_exam_notes,
+        parse_syllabus_image_with_ai,
+        parse_syllabus_pages_with_ai,
+    )
+    from backend.sample_data import load_sample_data_for_user
+    from backend.scheduler import (
+        add_days_iso,
+        build_replan_summary,
+        diff_days_iso,
+        generate_schedule,
+        local_today_iso,
+    )
+except ModuleNotFoundError:
+    from auth import (
+        clear_session_cookie,
+        consume_auth_token,
+        consume_oauth_state,
+        create_auth_token,
+        create_oauth_state,
+        create_session,
+        delete_session,
+        extract_token,
+        hash_password,
+        invalidate_all_user_sessions,
+        require_user,
+        serialize_user_row,
+        set_session_cookie,
+        utc_now_iso,
+        verify_password,
+    )
+    from config import settings
+    from db import connect, init_schema
+    from extractor import (
+        PdfExtractionError,
+        extract_pages_from_upload,
+        extract_text_from_upload,
+        infer_subject_name,
+        parse_marking_scheme_text,
+        parse_pages_deterministically,
+        parse_syllabus_preview,
+    )
+    from mailer import send_auth_email
+    from ollama_client import (
+        OllamaUnavailableError,
+        ask_doubt_assistant,
+        check_ollama_status,
+        generate_chapter_quiz,
+        generate_exam_notes,
+        parse_syllabus_image_with_ai,
+        parse_syllabus_pages_with_ai,
+    )
+    from sample_data import load_sample_data_for_user
+    from scheduler import (
+        add_days_iso,
+        build_replan_summary,
+        diff_days_iso,
+        generate_schedule,
+        local_today_iso,
+    )
 
 
 # --- Pydantic Schemas ---
@@ -970,6 +1019,40 @@ def create_app(db_path: str | None = None) -> FastAPI:
         units = parse_syllabus_preview(body.raw_text)
         return {"raw_text": body.raw_text, "units": units}
 
+    @app.post("/api/syllabus/text-preview")
+    def preview_syllabus_text_structured(
+        body: SyllabusPreviewBody,
+        user: dict[str, Any] = Depends(user_dep),
+    ):
+        pages = [{"page": 1, "text": body.raw_text.strip()}]
+        parser_mode = "ai"
+        parser_notice = ""
+        try:
+            parsed = parse_syllabus_pages_with_ai(pages=pages, filename="pasted_syllabus.txt")
+        except OllamaUnavailableError as exc:
+            parsed = parse_pages_deterministically(pages=pages, filename="pasted_syllabus.txt")
+            parser_mode = "local_fallback"
+            parser_notice = (
+                f"Extracted using local built-in parser ({exc}). Review and edit before confirming."
+            )
+        subjects = parsed.get("subjects", [])
+        if not subjects:
+            raise HTTPException(
+                status_code=400,
+                detail="No units, chapters, or topics could be extracted from the pasted text.",
+            )
+        return {
+            "filename": "Pasted Syllabus",
+            "page_count": 1,
+            "pages": pages,
+            "raw_text": body.raw_text.strip(),
+            "subjects": subjects,
+            "marking_scheme": parsed.get("marking_scheme", []),
+            "exam_pattern_notes": parsed.get("exam_pattern_notes", ""),
+            "parser_mode": parser_mode,
+            "parser_notice": parser_notice,
+        }
+
     @app.post("/api/syllabus/upload-preview")
     async def preview_syllabus_upload(
         file: UploadFile = File(...),
@@ -978,6 +1061,45 @@ def create_app(db_path: str | None = None) -> FastAPI:
         content = await file.read()
         if len(content) > 15 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="File size exceeds 15 MB limit.")
+
+        fname = (file.filename or "syllabus.pdf").lower()
+        image_exts = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+        }
+        matched_ext = next((ext for ext in image_exts if fname.endswith(ext)), None)
+        if matched_ext is not None:
+            try:
+                parsed = parse_syllabus_image_with_ai(
+                    image_bytes=content,
+                    mime_type=image_exts[matched_ext],
+                    filename=file.filename or "syllabus.png",
+                )
+            except OllamaUnavailableError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            subjects = parsed.get("subjects", [])
+            if not subjects:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No syllabus items were detected in this image. Try a clearer photo, upload a PDF, or add manually.",
+                )
+            return {
+                "filename": file.filename,
+                "page_count": 1,
+                "pages": [{"page": 1, "text": ""}],
+                "raw_text": f"[Image upload: {file.filename}]",
+                "subjects": subjects,
+                "marking_scheme": parsed.get("marking_scheme", []),
+                "exam_pattern_notes": parsed.get("exam_pattern_notes", ""),
+                "parser_mode": "ai_vision",
+                "parser_notice": "",
+            }
+
         try:
             pages = extract_pages_from_upload(file.filename or "syllabus.pdf", content)
         except PdfExtractionError as exc:

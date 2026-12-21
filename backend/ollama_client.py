@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import base64
 import json
 import re
 from typing import Any
 
 import httpx
 
-from backend.config import settings
-from backend.extractor import chunk_pages_with_overlap, parse_marking_scheme_text
+try:
+    from backend.config import settings
+    from backend.extractor import chunk_pages_with_overlap, parse_marking_scheme_text
+except ModuleNotFoundError:
+    from config import settings
+    from extractor import chunk_pages_with_overlap, parse_marking_scheme_text
 
 
 class OllamaUnavailableError(RuntimeError):
@@ -801,3 +806,103 @@ def parse_syllabus_pages_with_ai(
         full_text = "\n".join(p["text"] for p in pages)
         merged["marking_scheme"] = parse_marking_scheme_text(full_text)
     return merged
+
+
+def parse_syllabus_image_with_ai(
+    *,
+    image_bytes: bytes,
+    mime_type: str,
+    filename: str = "",
+) -> dict[str, Any]:
+    """
+    Extracts structured syllabus hierarchy from an uploaded image (.png/.jpg/.webp)
+    using Gemini Vision when GEMINI_API_KEY is configured, or local Ollama multimodal.
+    """
+    if not image_bytes:
+        raise ValueError("Uploaded image is empty.")
+
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    prompt = (
+        f"Source image: {filename or 'syllabus.png'}. "
+        "Extract ONLY the syllabus subjects, units, chapters, topics, and any marking scheme visible in this image. "
+        "Preserve original wording and order. Never invent missing items. "
+        "Return strict JSON matching: "
+        '{"subjects":[{"name":"","subject_code":"","source_pages":[1],"ambiguous":false,"ambiguity_reason":"",'
+        '"units":[{"number":"1","title":"","source_pages":[1],"ambiguous":false,"ambiguity_reason":"",'
+        '"chapters":[{"title":"","source_pages":[1],"ambiguous":false,"topics":[{"title":"","source_pages":[1]}]}],'
+        '"topics":[{"title":"","source_pages":[1]}]}]}],'
+        '"marking_scheme":[{"question_type":"","marks_per_question":1,"question_count":1}],"exam_pattern_notes":""}.'
+    )
+
+    use_gemini = settings.ai_provider == "gemini" or (
+        settings.ai_provider == "auto" and bool(settings.gemini_api_key)
+    )
+
+    if use_gemini:
+        if not settings.gemini_api_key:
+            raise OllamaUnavailableError(
+                "GEMINI_API_KEY is not set. Add it to backend/.env to extract syllabi from images."
+            )
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}"
+        )
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": prompt},
+                        {"inlineData": {"mimeType": mime_type, "data": b64}},
+                    ],
+                }
+            ],
+            "generationConfig": {"responseMimeType": "application/json"},
+        }
+        try:
+            with httpx.Client(timeout=settings.gemini_timeout_seconds) as client:
+                resp = client.post(url, json=payload)
+                if resp.status_code in (400, 401, 403):
+                    detail = resp.json().get("error", {}).get("message", resp.text)
+                    raise OllamaUnavailableError(f"Gemini Vision error ({resp.status_code}): {detail}")
+                resp.raise_for_status()
+                data = resp.json()
+                parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts") or []
+                raw = "".join(str(p.get("text", "")) for p in parts).strip()
+        except OllamaUnavailableError:
+            raise
+        except Exception as exc:
+            raise OllamaUnavailableError(f"Gemini image extraction failed: {exc}") from exc
+    else:
+        try:
+            with httpx.Client(timeout=settings.ollama_timeout_seconds) as client:
+                model_name = _resolve_model(client)
+                resp = client.post(
+                    f"{settings.ollama_base_url}/api/chat",
+                    json={
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": prompt, "images": [b64]}],
+                        "format": "json",
+                        "stream": False,
+                    },
+                )
+                if resp.status_code >= 400:
+                    raise OllamaUnavailableError(
+                        f"Local model '{model_name}' does not support image OCR/vision. "
+                        "Add GEMINI_API_KEY in backend/.env for image extraction, upload a searchable PDF, or add the syllabus manually."
+                    )
+                raw = str(resp.json().get("message", {}).get("content", "")).strip()
+        except OllamaUnavailableError:
+            raise
+        except Exception as exc:
+            raise OllamaUnavailableError(
+                f"Image extraction requires Gemini Vision (GEMINI_API_KEY in backend/.env) or a vision-capable Ollama model: {exc}"
+            ) from exc
+
+    try:
+        obj = _extract_json_object(raw)
+        return validate_parsed_syllabus(obj, [1])
+    except Exception as exc:
+        raise OllamaUnavailableError(
+            f"Could not parse structured syllabus from image ({exc}). Try a clearer photo, upload a PDF, or add manually."
+        ) from exc

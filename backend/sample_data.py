@@ -4,8 +4,12 @@ import json
 import sqlite3
 from typing import Any
 
-from backend.auth import utc_now_iso
-from backend.scheduler import add_days_iso, generate_schedule, local_today_iso
+try:
+    from backend.auth import utc_now_iso
+    from backend.scheduler import add_days_iso, generate_schedule, local_today_iso
+except ModuleNotFoundError:
+    from auth import utc_now_iso
+    from scheduler import add_days_iso, generate_schedule, local_today_iso
 
 
 def load_sample_data_for_user(

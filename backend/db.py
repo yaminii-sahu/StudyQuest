@@ -4,7 +4,10 @@ import sqlite3
 from pathlib import Path
 from typing import Iterator
 
-from backend.config import settings
+try:
+    from backend.config import settings
+except ModuleNotFoundError:
+    from config import settings
 
 
 def connect(db_path: str | None = None) -> sqlite3.Connection:

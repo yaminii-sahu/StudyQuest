@@ -3,7 +3,10 @@ from __future__ import annotations
 import smtplib
 from email.message import EmailMessage
 
-from backend.config import settings
+try:
+    from backend.config import settings
+except ModuleNotFoundError:
+    from config import settings
 
 
 def send_auth_email(

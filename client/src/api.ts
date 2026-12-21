@@ -407,6 +407,27 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ raw_text }),
     }),
+  previewSyllabusTextStructured: (raw_text: string) =>
+    request<{
+      filename: string;
+      page_count: number;
+      raw_text: string;
+      subjects: Array<{
+        name: string;
+        subject_code: string;
+        source_pages: number[];
+        ambiguous?: boolean;
+        ambiguity_reason?: string;
+        units: SyllabusUnitDraft[];
+      }>;
+      marking_scheme: MarkingSchemeEntry[];
+      exam_pattern_notes: string;
+      parser_mode?: 'ai' | 'local_fallback';
+      parser_notice?: string;
+    }>('/syllabus/text-preview', {
+      method: 'POST',
+      body: JSON.stringify({ raw_text }),
+    }),
   previewSyllabusFile: (
     file: File,
     onProgress?: (percent: number) => void,
