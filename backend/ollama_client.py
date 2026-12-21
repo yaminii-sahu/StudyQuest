@@ -1,0 +1,803 @@
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+import httpx
+
+from backend.config import settings
+from backend.extractor import chunk_pages_with_overlap, parse_marking_scheme_text
+
+
+class OllamaUnavailableError(RuntimeError):
+    """Raised when the configured local Ollama server or model cannot be reached."""
+
+
+def check_ollama_status() -> dict[str, Any]:
+    # Check Gemini first when configured
+    if settings.ai_provider in ("auto", "gemini") and settings.gemini_api_key:
+        return {
+            "available": True,
+            "provider": "gemini",
+            "server_reachable": True,
+            "base_url": "https://generativelanguage.googleapis.com",
+            "configured_model": settings.gemini_model,
+            "installed_models": [settings.gemini_model],
+            "message": f"Connected to Google Gemini ({settings.gemini_model}).",
+        }
+
+    if settings.ai_provider == "gemini" and not settings.gemini_api_key:
+        return {
+            "available": False,
+            "provider": "gemini",
+            "server_reachable": False,
+            "base_url": "https://generativelanguage.googleapis.com",
+            "configured_model": settings.gemini_model,
+            "installed_models": [],
+            "message": (
+                "GEMINI_API_KEY is missing in backend/.env. "
+                "Add your Gemini API key (or set AI_PROVIDER=ollama) and restart the backend."
+            ),
+        }
+
+    url = f"{settings.ollama_base_url}/api/tags"
+    try:
+        with httpx.Client(timeout=4.0) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            data = resp.json()
+            models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+            has_exact = any(
+                m == settings.ollama_model or m.startswith(f"{settings.ollama_model}:")
+                for m in models
+            )
+            fallback_qwen = next((m for m in models if "qwen" in m.lower()), None)
+            active_model = settings.ollama_model if has_exact else (fallback_qwen or (models[0] if models else settings.ollama_model))
+            has_model = bool(models)
+            return {
+                "available": has_model,
+                "provider": "ollama",
+                "server_reachable": True,
+                "base_url": settings.ollama_base_url,
+                "configured_model": active_model,
+                "installed_models": models,
+                "message": (
+                    f"Connected to Ollama with model {active_model}."
+                    if has_model
+                    else (
+                        f"Ollama is running, but no models are pulled yet. "
+                        f"Run: ollama pull {settings.ollama_model}"
+                    )
+                ),
+            }
+    except Exception:
+        return {
+            "available": False,
+            "provider": "ollama",
+            "server_reachable": False,
+            "base_url": settings.ollama_base_url,
+            "configured_model": settings.ollama_model,
+            "installed_models": [],
+            "message": (
+                f"No Gemini API key set and Ollama is unavailable at {settings.ollama_base_url}. "
+                f"Set GEMINI_API_KEY in backend/.env or start Ollama (`ollama serve`)."
+            ),
+        }
+
+
+def _resolve_model(client: httpx.Client) -> str:
+    try:
+        resp = client.get(f"{settings.ollama_base_url}/api/tags", timeout=3.0)
+        resp.raise_for_status()
+        models = [m.get("name", "") for m in resp.json().get("models", []) if m.get("name")]
+        if any(m == settings.ollama_model or m.startswith(f"{settings.ollama_model}:") for m in models):
+            return settings.ollama_model
+        for m in models:
+            if "qwen" in m.lower():
+                return m
+        if models:
+            return models[0]
+    except Exception:
+        pass
+    return settings.ollama_model
+
+
+def _chat_gemini(messages: list[dict[str, str]], *, json_mode: bool = False) -> str:
+    if not settings.gemini_api_key:
+        raise OllamaUnavailableError(
+            "GEMINI_API_KEY is not configured on the backend. Add it to backend/.env."
+        )
+
+    system_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
+    contents = [
+        {
+            "role": "model" if m.get("role") == "assistant" else "user",
+            "parts": [{"text": m["content"]}],
+        }
+        for m in messages
+        if m.get("role") != "system" and m.get("content")
+    ]
+
+    payload: dict[str, Any] = {"contents": contents}
+    if system_parts:
+        payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+    if json_mode:
+        payload["generationConfig"] = {"responseMimeType": "application/json"}
+
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}"
+    )
+    try:
+        with httpx.Client(timeout=settings.gemini_timeout_seconds) as client:
+            resp = client.post(url, json=payload)
+            if resp.status_code in (400, 401, 403):
+                detail = resp.json().get("error", {}).get("message", resp.text)
+                raise OllamaUnavailableError(f"Gemini API error ({resp.status_code}): {detail}")
+            resp.raise_for_status()
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                raise OllamaUnavailableError("Gemini returned no candidates.")
+            parts = candidates[0].get("content", {}).get("parts") or []
+            text = "".join(str(p.get("text", "")) for p in parts).strip()
+            if not text:
+                raise OllamaUnavailableError("Gemini returned an empty response.")
+            return text
+    except OllamaUnavailableError:
+        raise
+    except httpx.TimeoutException as exc:
+        raise OllamaUnavailableError(
+            f"Gemini API timed out after {int(settings.gemini_timeout_seconds)}s."
+        ) from exc
+    except Exception as exc:
+        raise OllamaUnavailableError(f"Gemini API request failed: {exc}") from exc
+
+
+def _chat_ollama(messages: list[dict[str, str]], *, json_mode: bool = False) -> str:
+    if settings.ai_provider == "gemini" or (
+        settings.ai_provider == "auto" and settings.gemini_api_key
+    ):
+        return _chat_gemini(messages, json_mode=json_mode)
+
+    try:
+        with httpx.Client(timeout=settings.ollama_timeout_seconds) as client:
+            model_name = _resolve_model(client)
+            payload: dict[str, Any] = {
+                "model": model_name,
+                "messages": messages,
+                "stream": False,
+            }
+            if json_mode:
+                payload["format"] = "json"
+            resp = client.post(f"{settings.ollama_base_url}/api/chat", json=payload)
+            if resp.status_code == 404:
+                raise OllamaUnavailableError(
+                    f"Model '{model_name}' was not found in Ollama. "
+                    f"Run `ollama pull {settings.ollama_model}` and try again."
+                )
+            resp.raise_for_status()
+            body = resp.json()
+            content = body.get("message", {}).get("content", "")
+            if not isinstance(content, str) or not content.strip():
+                raise OllamaUnavailableError(
+                    f"Ollama returned an empty response from '{model_name}'."
+                )
+            return content.strip()
+    except OllamaUnavailableError:
+        raise
+    except httpx.ConnectError as exc:
+        raise OllamaUnavailableError(
+            f"Cannot connect to local Ollama at {settings.ollama_base_url}. "
+            f"Start Ollama (`ollama serve`) and ensure '{settings.ollama_model}' is installed."
+        ) from exc
+    except httpx.TimeoutException as exc:
+        raise OllamaUnavailableError(
+            f"Ollama timed out after {int(settings.ollama_timeout_seconds)}s "
+            f"waiting for '{settings.ollama_model}'."
+        ) from exc
+    except Exception as exc:
+        raise OllamaUnavailableError(
+            f"Ollama request failed ({settings.ollama_model}): {exc}"
+        ) from exc
+
+
+def _extract_json_object(raw: str) -> dict[str, Any]:
+    cleaned = raw.strip()
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned)
+    if fence:
+        cleaned = fence.group(1).strip()
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected a JSON object.")
+    return parsed
+
+
+def validate_quiz_questions(raw_questions: Any) -> list[dict[str, Any]]:
+    """
+    Strictly validates AI-generated multiple-choice questions before showing them to students.
+    """
+    if not isinstance(raw_questions, list) or len(raw_questions) == 0:
+        raise ValueError("Quiz generator returned no questions.")
+
+    validated: list[dict[str, Any]] = []
+    for idx, q in enumerate(raw_questions, start=1):
+        if not isinstance(q, dict):
+            raise ValueError(f"Question {idx} is not an object.")
+        prompt = str(q.get("question", "")).strip()
+        options = q.get("options")
+        correct_index = q.get("correct_index")
+        explanation = str(q.get("explanation", "")).strip()
+        topic = str(q.get("topic", "")).strip()
+
+        if len(prompt) < 8:
+            raise ValueError(f"Question {idx} prompt is too short or missing.")
+        if not isinstance(options, list) or len(options) != 4:
+            raise ValueError(f"Question {idx} must have exactly 4 options.")
+        clean_opts = [str(o).strip() for o in options]
+        if any(not o for o in clean_opts) or len(set(o.lower() for o in clean_opts)) != 4:
+            raise ValueError(f"Question {idx} options must be 4 distinct non-empty strings.")
+        if (
+            not isinstance(correct_index, int)
+            or isinstance(correct_index, bool)
+            or correct_index < 0
+            or correct_index > 3
+        ):
+            raise ValueError(f"Question {idx} correct_index must be an integer 0..3.")
+        if len(explanation) < 5:
+            raise ValueError(f"Question {idx} is missing an answer explanation.")
+
+        validated.append(
+            {
+                "id": idx,
+                "question": prompt,
+                "options": clean_opts,
+                "correct_index": correct_index,
+                "explanation": explanation,
+                "topic": topic or "General",
+            }
+        )
+    return validated
+
+
+def ask_doubt_assistant(
+    *,
+    subject_name: str,
+    chapter_title: str,
+    syllabus_excerpt: str,
+    full_syllabus_text: str,
+    question: str,
+    history: list[dict[str, str]],
+) -> dict[str, Any]:
+    context = syllabus_excerpt.strip() or full_syllabus_text.strip()[:3000]
+    system_prompt = (
+        "You are StudyQuest's university doubt assistant. "
+        "Answer ONLY using the provided chapter and syllabus context. "
+        "Explain concepts in simple language with a short concrete example. "
+        "Return strict JSON with keys: "
+        '{"answer": string, "source_passage": string, "supported": boolean}. '
+        "If the provided syllabus material does NOT support answering the question, "
+        'set "supported": false, leave "source_passage": "", and clearly explain that '
+        "the supplied syllabus material does not cover this question."
+    )
+    user_payload = (
+        f"Subject: {subject_name}\n"
+        f"Chapter: {chapter_title}\n"
+        f"Chapter syllabus context:\n\"\"\"\n{context or '(no syllabus context provided)'}\n\"\"\"\n\n"
+        f"Student question: {question}"
+    )
+
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    for h in history[-6:]:
+        if h.get("role") in ("user", "assistant") and h.get("content"):
+            messages.append({"role": h["role"], "content": h["content"]})
+    messages.append({"role": "user", "content": user_payload})
+
+    raw = _chat_ollama(messages, json_mode=True)
+    try:
+        parsed = _extract_json_object(raw)
+        answer = str(parsed.get("answer", "")).strip()
+        if not answer:
+            raise ValueError("Empty answer")
+        return {
+            "answer": answer,
+            "source_passage": str(parsed.get("source_passage", "")).strip(),
+            "supported": bool(parsed.get("supported", True)),
+        }
+    except Exception:
+        return {
+            "answer": raw,
+            "source_passage": "",
+            "supported": bool(context),
+        }
+
+
+def generate_chapter_quiz(
+    *,
+    subject_name: str,
+    chapter_title: str,
+    syllabus_excerpt: str,
+    num_questions: int = 5,
+) -> list[dict[str, Any]]:
+    context = syllabus_excerpt.strip()
+    if not context:
+        context = f"{subject_name} - {chapter_title}"
+
+    system_prompt = (
+        "You are a university exam quiz generator. "
+        "Generate multiple-choice questions strictly grounded in the chapter material. "
+        "Return ONLY valid JSON of the form: "
+        '{"questions": [{"question": "...", "options": ["A", "B", "C", "D"], '
+        '"correct_index": 0, "explanation": "...", "topic": "..."}]}. '
+        "Each question must have exactly 4 distinct options, one correct_index (0-3), "
+        "and a clear explanation."
+    )
+    user_prompt = (
+        f"Subject: {subject_name}\n"
+        f"Chapter: {chapter_title}\n"
+        f"Syllabus material:\n\"\"\"\n{context}\n\"\"\"\n\n"
+        f"Generate exactly {num_questions} university-level multiple-choice questions."
+    )
+    raw = _chat_ollama(
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        json_mode=True,
+    )
+    try:
+        parsed = _extract_json_object(raw)
+        return validate_quiz_questions(parsed.get("questions"))
+    except ValueError as exc:
+        raise OllamaUnavailableError(
+            f"Generated quiz failed validation: {exc}. Please try regenerating."
+        ) from exc
+    except json.JSONDecodeError as exc:
+        raise OllamaUnavailableError(
+            f"Model '{settings.ollama_model}' returned invalid JSON for quiz generation."
+        ) from exc
+
+
+def generate_exam_notes(
+    *,
+    subject_name: str,
+    chapter_title: str,
+    syllabus_excerpt: str,
+    marking_scheme: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if not marking_scheme:
+        raise ValueError(
+            "A university marking scheme is required before generating exam-oriented notes."
+        )
+
+    marks_list = [
+        f"{m['question_type']} ({m['marks_per_question']} mark{'s' if m['marks_per_question'] != 1 else ''})"
+        for m in marking_scheme
+    ]
+    scheme_summary = "\n".join(f"- {item}" for item in marks_list)
+
+    system_prompt = (
+        "You are StudyQuest's exam-oriented notes assistant for university students. "
+        "Organize answers STRICTLY by the marks specified in the student's supplied marking scheme. "
+        "Include definitions, key points, formulas, and examples where relevant. "
+        "Do NOT invent additional mark categories. "
+        "Return strict JSON: "
+        '{"sections": [{"label": "1-Mark Answers", "marks": 1, "markdown": "..."}], '
+        '"summary_markdown": "..."}.'
+    )
+    user_prompt = (
+        f"Subject: {subject_name}\n"
+        f"Chapter: {chapter_title}\n"
+        f"Syllabus material:\n\"\"\"\n{syllabus_excerpt.strip() or chapter_title}\n\"\"\"\n\n"
+        f"Supplied marking scheme:\n{scheme_summary}\n\n"
+        "Generate concise, exam-ready AI-assisted notes tailored strictly to these mark weights."
+    )
+    raw = _chat_ollama(
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        json_mode=True,
+    )
+    try:
+        parsed = _extract_json_object(raw)
+        sections = parsed.get("sections", [])
+        summary = str(parsed.get("summary_markdown", "")).strip()
+        if not isinstance(sections, list) or not sections:
+            raise ValueError("Missing sections list")
+        lines = [
+            f"> *AI-assisted notes generated with {settings.ollama_model} based on your supplied marking scheme.*",
+            "",
+        ]
+        if summary:
+            lines.extend([summary, ""])
+        clean_sections = []
+        for sec in sections:
+            label = str(sec.get("label", "Section")).strip()
+            marks = sec.get("marks")
+            md = str(sec.get("markdown", "")).strip()
+            clean_sections.append({"label": label, "marks": marks, "markdown": md})
+            lines.extend([f"## {label}", md, ""])
+        return {
+            "sections": clean_sections,
+            "content_markdown": "\n".join(lines).strip(),
+        }
+    except Exception:
+        return {
+            "sections": [{"label": "AI-Assisted Exam Notes", "marks": None, "markdown": raw}],
+            "content_markdown": (
+                f"> *AI-assisted notes generated with {settings.ollama_model}.*\n\n{raw}"
+            ),
+        }
+
+
+def _normalize_pages(raw_pages: Any, fallback_pages: list[int]) -> list[int]:
+    if not isinstance(raw_pages, list):
+        return fallback_pages
+    cleaned = sorted({int(p) for p in raw_pages if isinstance(p, (int, float)) and int(p) > 0})
+    return cleaned or fallback_pages
+
+
+def validate_parsed_syllabus(raw_obj: Any, chunk_pages: list[int]) -> dict[str, Any]:
+    """
+    Validates the AI syllabus parser JSON strictly on the backend.
+    Preserves Subject -> Unit -> (optional Chapter) -> Topic hierarchy and source pages.
+    """
+    if not isinstance(raw_obj, dict):
+        raise ValueError("AI syllabus parser must return a JSON object.")
+
+    raw_subjects = raw_obj.get("subjects")
+    if not isinstance(raw_subjects, list):
+        raise ValueError("Missing 'subjects' array in AI response.")
+
+    validated_subjects: list[dict[str, Any]] = []
+    for s in raw_subjects:
+        if not isinstance(s, dict):
+            continue
+        s_name = str(s.get("name", "")).strip()
+        if not s_name:
+            continue
+        s_code = str(s.get("subject_code") or "").strip()
+        s_pages = _normalize_pages(s.get("source_pages"), chunk_pages)
+        s_ambig = bool(s.get("ambiguous", False))
+        s_reason = str(s.get("ambiguity_reason") or "").strip()
+
+        raw_units = s.get("units")
+        if not isinstance(raw_units, list):
+            raw_units = []
+
+        validated_units: list[dict[str, Any]] = []
+        for u_idx, u in enumerate(raw_units, start=1):
+            if not isinstance(u, dict):
+                continue
+            u_title = str(u.get("title", "")).strip()
+            if not u_title:
+                continue
+            u_num = str(u.get("number") or u_idx).strip()
+            u_pages = _normalize_pages(u.get("source_pages"), s_pages)
+            u_ambig = bool(u.get("ambiguous", False))
+            u_reason = str(u.get("ambiguity_reason") or "").strip()
+
+            validated_chapters: list[dict[str, Any]] = []
+            raw_chapters = u.get("chapters")
+            if isinstance(raw_chapters, list):
+                for c in raw_chapters:
+                    if not isinstance(c, dict):
+                        continue
+                    c_title = str(c.get("title", "")).strip()
+                    if not c_title:
+                        continue
+                    c_pages = _normalize_pages(c.get("source_pages"), u_pages)
+                    c_topics: list[dict[str, Any]] = []
+                    if isinstance(c.get("topics"), list):
+                        for t in c["topics"]:
+                            if isinstance(t, dict) and str(t.get("title", "")).strip():
+                                c_topics.append(
+                                    {
+                                        "title": str(t["title"]).strip(),
+                                        "source_pages": _normalize_pages(t.get("source_pages"), c_pages),
+                                        "ambiguous": bool(t.get("ambiguous", False)),
+                                        "ambiguity_reason": str(t.get("ambiguity_reason") or "").strip(),
+                                    }
+                                )
+                            elif isinstance(t, str) and t.strip():
+                                c_topics.append(
+                                    {
+                                        "title": t.strip(),
+                                        "source_pages": c_pages,
+                                        "ambiguous": False,
+                                        "ambiguity_reason": "",
+                                    }
+                                )
+                    validated_chapters.append(
+                        {
+                            "title": c_title,
+                            "source_pages": c_pages,
+                            "ambiguous": bool(c.get("ambiguous", False)),
+                            "ambiguity_reason": str(c.get("ambiguity_reason") or "").strip(),
+                            "topics": c_topics,
+                        }
+                    )
+
+            # Topics directly under a unit (when no chapter headings exist)
+            validated_unit_topics: list[dict[str, Any]] = []
+            raw_topics = u.get("topics")
+            if isinstance(raw_topics, list):
+                for t in raw_topics:
+                    if isinstance(t, dict) and str(t.get("title", "")).strip():
+                        validated_unit_topics.append(
+                            {
+                                "title": str(t["title"]).strip(),
+                                "source_pages": _normalize_pages(t.get("source_pages"), u_pages),
+                                "ambiguous": bool(t.get("ambiguous", False)),
+                                "ambiguity_reason": str(t.get("ambiguity_reason") or "").strip(),
+                            }
+                        )
+                    elif isinstance(t, str) and t.strip():
+                        validated_unit_topics.append(
+                            {
+                                "title": t.strip(),
+                                "source_pages": u_pages,
+                                "ambiguous": False,
+                                "ambiguity_reason": "",
+                            }
+                        )
+
+            validated_units.append(
+                {
+                    "number": u_num,
+                    "title": u_title,
+                    "source_pages": u_pages,
+                    "ambiguous": u_ambig,
+                    "ambiguity_reason": u_reason,
+                    "chapters": validated_chapters,
+                    "topics": validated_unit_topics,
+                }
+            )
+
+        validated_subjects.append(
+            {
+                "name": s_name,
+                "subject_code": s_code,
+                "source_pages": s_pages,
+                "ambiguous": s_ambig,
+                "ambiguity_reason": s_reason,
+                "units": validated_units,
+            }
+        )
+
+    raw_scheme = raw_obj.get("marking_scheme")
+    clean_scheme: list[dict[str, Any]] = []
+    if isinstance(raw_scheme, list):
+        for item in raw_scheme:
+            if not isinstance(item, dict):
+                continue
+            qt = str(item.get("question_type", "")).strip()
+            mpq = item.get("marks_per_question")
+            qcnt = item.get("question_count", 1)
+            if qt and isinstance(mpq, int) and mpq > 0:
+                clean_scheme.append(
+                    {
+                        "question_type": qt,
+                        "marks_per_question": mpq,
+                        "question_count": int(qcnt) if isinstance(qcnt, int) and qcnt > 0 else 1,
+                    }
+                )
+
+    return {
+        "subjects": validated_subjects,
+        "marking_scheme": clean_scheme,
+        "exam_pattern_notes": str(raw_obj.get("exam_pattern_notes") or "").strip(),
+    }
+
+
+def merge_parsed_syllabi(chunks: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Merges overlapping chunk extractions into one deduplicated hierarchy,
+    preserving original order and combining source_pages.
+    """
+    subjects_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    ordered_subjects: list[dict[str, Any]] = []
+    scheme_seen: set[tuple[str, int]] = set()
+    merged_scheme: list[dict[str, Any]] = []
+    pattern_notes: list[str] = []
+
+    for chunk in chunks:
+        if chunk.get("exam_pattern_notes"):
+            note = str(chunk["exam_pattern_notes"]).strip()
+            if note and note not in pattern_notes:
+                pattern_notes.append(note)
+
+        for ms in chunk.get("marking_scheme", []):
+            k = (ms["question_type"].lower(), int(ms["marks_per_question"]))
+            if k not in scheme_seen:
+                scheme_seen.add(k)
+                merged_scheme.append(ms)
+
+        for sub in chunk.get("subjects", []):
+            s_key = (sub["name"].strip().lower(), sub.get("subject_code", "").strip().lower())
+            if s_key not in subjects_by_key:
+                new_sub = {
+                    "name": sub["name"],
+                    "subject_code": sub.get("subject_code", ""),
+                    "source_pages": list(sub.get("source_pages", [])),
+                    "ambiguous": bool(sub.get("ambiguous", False)),
+                    "ambiguity_reason": sub.get("ambiguity_reason", ""),
+                    "units": [],
+                    "_unit_map": {},
+                }
+                subjects_by_key[s_key] = new_sub
+                ordered_subjects.append(new_sub)
+            target_sub = subjects_by_key[s_key]
+            target_sub["source_pages"] = sorted(
+                set(target_sub["source_pages"]) | set(sub.get("source_pages", []))
+            )
+
+            for unit in sub.get("units", []):
+                u_key = (unit.get("number", "").strip().lower(), unit["title"].strip().lower())
+                if u_key not in target_sub["_unit_map"]:
+                    new_unit = {
+                        "number": unit.get("number", ""),
+                        "title": unit["title"],
+                        "source_pages": list(unit.get("source_pages", [])),
+                        "ambiguous": bool(unit.get("ambiguous", False)),
+                        "ambiguity_reason": unit.get("ambiguity_reason", ""),
+                        "chapters": [],
+                        "topics": [],
+                        "_chap_map": {},
+                        "_topic_keys": set(),
+                    }
+                    target_sub["_unit_map"][u_key] = new_unit
+                    target_sub["units"].append(new_unit)
+                target_unit = target_sub["_unit_map"][u_key]
+                target_unit["source_pages"] = sorted(
+                    set(target_unit["source_pages"]) | set(unit.get("source_pages", []))
+                )
+
+                # Merge direct unit topics
+                for t in unit.get("topics", []):
+                    t_key = t["title"].strip().lower()
+                    if t_key not in target_unit["_topic_keys"]:
+                        target_unit["_topic_keys"].add(t_key)
+                        target_unit["topics"].append(dict(t))
+                    else:
+                        for existing_t in target_unit["topics"]:
+                            if existing_t["title"].strip().lower() == t_key:
+                                existing_t["source_pages"] = sorted(
+                                    set(existing_t["source_pages"]) | set(t.get("source_pages", []))
+                                )
+
+                # Merge explicit chapters & their topics
+                for ch in unit.get("chapters", []):
+                    c_key = ch["title"].strip().lower()
+                    if c_key not in target_unit["_chap_map"]:
+                        new_ch = {
+                            "title": ch["title"],
+                            "source_pages": list(ch.get("source_pages", [])),
+                            "ambiguous": bool(ch.get("ambiguous", False)),
+                            "ambiguity_reason": ch.get("ambiguity_reason", ""),
+                            "topics": [],
+                            "_topic_keys": set(),
+                        }
+                        target_unit["_chap_map"][c_key] = new_ch
+                        target_unit["chapters"].append(new_ch)
+                    target_ch = target_unit["_chap_map"][c_key]
+                    target_ch["source_pages"] = sorted(
+                        set(target_ch["source_pages"]) | set(ch.get("source_pages", []))
+                    )
+                    for t in ch.get("topics", []):
+                        t_key = t["title"].strip().lower()
+                        if t_key not in target_ch["_topic_keys"]:
+                            target_ch["_topic_keys"].add(t_key)
+                            target_ch["topics"].append(dict(t))
+                        else:
+                            for existing_t in target_ch["topics"]:
+                                if existing_t["title"].strip().lower() == t_key:
+                                    existing_t["source_pages"] = sorted(
+                                        set(existing_t["source_pages"]) | set(t.get("source_pages", []))
+                                    )
+
+    # Strip internal dedup helpers
+    for sub in ordered_subjects:
+        sub.pop("_unit_map", None)
+        for u in sub["units"]:
+            u.pop("_chap_map", None)
+            u.pop("_topic_keys", None)
+            for c in u["chapters"]:
+                c.pop("_topic_keys", None)
+
+    return {
+        "subjects": ordered_subjects,
+        "marking_scheme": merged_scheme,
+        "exam_pattern_notes": "\n".join(pattern_notes),
+    }
+
+
+def parse_syllabus_pages_with_ai(
+    *,
+    pages: list[dict[str, Any]],
+    filename: str = "",
+) -> dict[str, Any]:
+    """
+    Parses page-by-page syllabus text using the backend AI model (Ollama/Qwen).
+    Splits long PDFs into overlapping page sections, validates each JSON response,
+    merges duplicates, and flags ambiguous headings instead of guessing.
+    """
+    if not pages:
+        raise ValueError("Cannot run AI syllabus parser on empty extracted text.")
+
+    chunks = chunk_pages_with_overlap(pages, chunk_size=4, overlap=1)
+    parsed_chunks: list[dict[str, Any]] = []
+
+    system_prompt = (
+        "You are a precise university syllabus parser. Extract ONLY what is explicitly present in the provided syllabus pages. "
+        "Preserve original wording and order. NEVER invent missing chapters, topics, or marking schemes. "
+        "Keep exam patterns and marking schemes separate from the topic hierarchy. "
+        "If a heading is ambiguous or unclear, set \"ambiguous\": true and provide \"ambiguity_reason\" instead of guessing.\n\n"
+        "Return STRICT JSON matching this exact schema:\n"
+        "{\n"
+        '  "subjects": [\n'
+        "    {\n"
+        '      "name": "Subject Name",\n'
+        '      "subject_code": "CS101 or empty string",\n'
+        '      "source_pages": [1],\n'
+        '      "ambiguous": false,\n'
+        '      "ambiguity_reason": "",\n'
+        '      "units": [\n'
+        "        {\n"
+        '          "number": "1",\n'
+        '          "title": "Unit Title",\n'
+        '          "source_pages": [1],\n'
+        '          "ambiguous": false,\n'
+        '          "ambiguity_reason": "",\n'
+        '          "chapters": [\n'
+        "            {\n"
+        '              "title": "Explicit Chapter Title",\n'
+        '              "source_pages": [1],\n'
+        '              "ambiguous": false,\n'
+        '              "ambiguity_reason": "",\n'
+        '              "topics": [{"title": "Topic Title", "source_pages": [1], "ambiguous": false}]\n'
+        "            }\n"
+        "          ],\n"
+        '          "topics": [{"title": "Direct Unit Topic (only when no chapter headings exist)", "source_pages": [1], "ambiguous": false}]\n'
+        "        }\n"
+        "      ]\n"
+        "    }\n"
+        "  ],\n"
+        '  "marking_scheme": [{"question_type": "Short Answer", "marks_per_question": 2, "question_count": 5}],\n'
+        '  "exam_pattern_notes": ""\n'
+        "}"
+    )
+
+    for chunk in chunks:
+        chunk_page_nums = [int(p["page"]) for p in chunk]
+        formatted_pages = "\n\n".join(
+            f"=== PAGE {p['page']} ===\n{p['text']}" for p in chunk
+        )
+        user_prompt = (
+            f"Source file: {filename or 'syllabus.pdf'}\n"
+            f"Pages included: {chunk_page_nums}\n\n"
+            f"{formatted_pages}"
+        )
+        raw = _chat_ollama(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            json_mode=True,
+        )
+        try:
+            obj = _extract_json_object(raw)
+            validated = validate_parsed_syllabus(obj, chunk_page_nums)
+        except Exception as exc:
+            raise OllamaUnavailableError(
+                f"AI syllabus parser returned invalid structured JSON: {exc}"
+            ) from exc
+        parsed_chunks.append(validated)
+
+    merged = merge_parsed_syllabi(parsed_chunks)
+    if not merged["marking_scheme"]:
+        full_text = "\n".join(p["text"] for p in pages)
+        merged["marking_scheme"] = parse_marking_scheme_text(full_text)
+    return merged

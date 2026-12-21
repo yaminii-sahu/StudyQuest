@@ -1,0 +1,19 @@
+{
+  "name": "studyquest",
+  "version": "1.0.0",
+  "description": "A local-first study planner that converts a syllabus into a realistic daily revision schedule and replans missed work.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:server": "python -m uvicorn backend.main:app --host 127.0.0.1 --port 3005 --reload",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix client run build",
+    "start": "python -m uvicorn backend.main:app --host 127.0.0.1 --port 3005",
+    "test": "python -m pytest tests/test_backend.py -v",
+    "typecheck": "npm --prefix client run typecheck"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "license": "MIT"
+}
