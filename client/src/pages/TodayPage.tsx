@@ -241,7 +241,7 @@ export function TodayPage({
                       <span>{task.subject_name}</span>
                       <span>Planned today: {formatMinutes(task.minutes)}</span>
                       <span>Total remaining: {formatMinutes(task.remaining_minutes)}</span>
-                      <span>Exam: {task.exam_date}</span>
+                      <span>Exam: {task.exam_date || 'Not set'}</span>
                     </div>
                   </div>
                   <div className="list-row-actions">

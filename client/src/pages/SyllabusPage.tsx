@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   api,
+  localTodayIso,
   type MarkingSchemeEntry,
   type Subject,
   type SyllabusUnitDraft,
@@ -297,8 +298,34 @@ export function SyllabusPage({
                   <div>
                     <h2 className="card-title-row">{selected.name}</h2>
                     <p className="card-subtitle">
-                      {[selected.university, selected.course, selected.semester].filter(Boolean).join(' · ') || 'University details not set'} · Exam {formatShortDate(selected.exam_date)} ({selected.exam_date})
+                      {[selected.university, selected.course, selected.semester].filter(Boolean).join(' · ') || 'University details not set'} ·{' '}
+                      {selected.exam_date ? `Exam ${formatShortDate(selected.exam_date)} (${selected.exam_date})` : 'Exam date not set'}
                     </p>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                      <label htmlFor="subject-exam-date-edit" style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                        Exam date:
+                      </label>
+                      <input
+                        id="subject-exam-date-edit"
+                        type="date"
+                        min={localTodayIso()}
+                        value={selected.exam_date}
+                        onChange={(e) => {
+                          const nextDate = e.target.value;
+                          void api.updateSubject(selected.id, { exam_date: nextDate }).then(() => onRefresh());
+                        }}
+                        style={{ padding: '5px 8px', borderRadius: 8, border: '1px solid var(--border-strong)', fontSize: 12.5 }}
+                      />
+                      {selected.exam_date && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => void api.updateSubject(selected.id, { exam_date: '' }).then(() => onRefresh())}
+                        >
+                          Clear date
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <button
                     type="button"

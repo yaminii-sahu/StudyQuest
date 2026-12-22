@@ -1,0 +1,25 @@
+{
+  "name": "StudyQuest — Study Planner",
+  "short_name": "StudyQuest",
+  "description": "Plan. Study. Achieve. Your personal university study planner.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#F6F1E8",
+  "theme_color": "#193D35",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

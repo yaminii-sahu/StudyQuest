@@ -108,6 +108,61 @@ def _resolve_model(client: httpx.Client) -> str:
     return settings.ollama_model
 
 
+def _gemini_candidate_models() -> list[str]:
+    candidates = [
+        settings.gemini_model,
+        "gemini-3.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-2.5-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash",
+    ]
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for m in candidates:
+        name = m.strip()
+        if name and name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    return ordered
+
+
+def _gemini_post_with_fallback(payload: dict[str, Any], *, error_prefix: str) -> dict[str, Any]:
+    headers = {"x-goog-api-key": settings.gemini_api_key}
+    last_error = f"{error_prefix}: Request failed."
+    for model_name in _gemini_candidate_models():
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent"
+        )
+        try:
+            with httpx.Client(timeout=settings.gemini_timeout_seconds) as client:
+                resp = client.post(url, headers=headers, json=payload)
+            if resp.status_code in (404, 429, 500, 502, 503, 504):
+                try:
+                    detail = resp.json().get("error", {}).get("message", resp.text)
+                except Exception:
+                    detail = resp.text
+                last_error = f"{error_prefix} ({resp.status_code}): {detail}"
+                continue
+            if resp.status_code >= 400:
+                try:
+                    detail = resp.json().get("error", {}).get("message", resp.text)
+                except Exception:
+                    detail = resp.text
+                raise OllamaUnavailableError(f"{error_prefix} ({resp.status_code}): {detail}")
+            return resp.json()
+        except OllamaUnavailableError:
+            raise
+        except httpx.TimeoutException as exc:
+            last_error = f"Gemini API timed out after {int(settings.gemini_timeout_seconds)}s."
+            continue
+        except Exception as exc:
+            last_error = f"{error_prefix}: {exc}"
+            continue
+    raise OllamaUnavailableError(last_error)
+
+
 def _chat_gemini(messages: list[dict[str, str]], *, json_mode: bool = False) -> str:
     if not settings.gemini_api_key:
         raise OllamaUnavailableError(
@@ -130,34 +185,15 @@ def _chat_gemini(messages: list[dict[str, str]], *, json_mode: bool = False) -> 
     if json_mode:
         payload["generationConfig"] = {"responseMimeType": "application/json"}
 
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}"
-    )
-    try:
-        with httpx.Client(timeout=settings.gemini_timeout_seconds) as client:
-            resp = client.post(url, json=payload)
-            if resp.status_code in (400, 401, 403):
-                detail = resp.json().get("error", {}).get("message", resp.text)
-                raise OllamaUnavailableError(f"Gemini API error ({resp.status_code}): {detail}")
-            resp.raise_for_status()
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
-                raise OllamaUnavailableError("Gemini returned no candidates.")
-            parts = candidates[0].get("content", {}).get("parts") or []
-            text = "".join(str(p.get("text", "")) for p in parts).strip()
-            if not text:
-                raise OllamaUnavailableError("Gemini returned an empty response.")
-            return text
-    except OllamaUnavailableError:
-        raise
-    except httpx.TimeoutException as exc:
-        raise OllamaUnavailableError(
-            f"Gemini API timed out after {int(settings.gemini_timeout_seconds)}s."
-        ) from exc
-    except Exception as exc:
-        raise OllamaUnavailableError(f"Gemini API request failed: {exc}") from exc
+    data = _gemini_post_with_fallback(payload, error_prefix="Gemini API error")
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise OllamaUnavailableError("Gemini returned no candidates.")
+    parts = candidates[0].get("content", {}).get("parts") or []
+    text = "".join(str(p.get("text", "")) for p in parts).strip()
+    if not text:
+        raise OllamaUnavailableError("Gemini returned an empty response.")
+    return text
 
 
 def _chat_ollama(messages: list[dict[str, str]], *, json_mode: bool = False) -> str:
@@ -732,8 +768,14 @@ def parse_syllabus_pages_with_ai(
     if not pages:
         raise ValueError("Cannot run AI syllabus parser on empty extracted text.")
 
-    chunks = chunk_pages_with_overlap(pages, chunk_size=4, overlap=1)
-    parsed_chunks: list[dict[str, Any]] = []
+    use_gemini = settings.ai_provider == "gemini" or (
+        settings.ai_provider == "auto" and bool(settings.gemini_api_key)
+    )
+    chunks = chunk_pages_with_overlap(
+        pages,
+        chunk_size=8 if use_gemini else 4,
+        overlap=1,
+    )
 
     system_prompt = (
         "You are a precise university syllabus parser. Extract ONLY what is explicitly present in the provided syllabus pages. "
@@ -775,7 +817,7 @@ def parse_syllabus_pages_with_ai(
         "}"
     )
 
-    for chunk in chunks:
+    def _process_chunk(chunk: list[dict[str, Any]]) -> dict[str, Any]:
         chunk_page_nums = [int(p["page"]) for p in chunk]
         formatted_pages = "\n\n".join(
             f"=== PAGE {p['page']} ===\n{p['text']}" for p in chunk
@@ -794,12 +836,19 @@ def parse_syllabus_pages_with_ai(
         )
         try:
             obj = _extract_json_object(raw)
-            validated = validate_parsed_syllabus(obj, chunk_page_nums)
+            return validate_parsed_syllabus(obj, chunk_page_nums)
         except Exception as exc:
             raise OllamaUnavailableError(
                 f"AI syllabus parser returned invalid structured JSON: {exc}"
             ) from exc
-        parsed_chunks.append(validated)
+
+    if len(chunks) > 1 and use_gemini:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            parsed_chunks = list(pool.map(_process_chunk, chunks))
+    else:
+        parsed_chunks = [_process_chunk(chunk) for chunk in chunks]
 
     merged = merge_parsed_syllabi(parsed_chunks)
     if not merged["marking_scheme"]:
@@ -843,10 +892,6 @@ def parse_syllabus_image_with_ai(
             raise OllamaUnavailableError(
                 "GEMINI_API_KEY is not set. Add it to backend/.env to extract syllabi from images."
             )
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}"
-        )
         payload = {
             "contents": [
                 {
@@ -859,20 +904,9 @@ def parse_syllabus_image_with_ai(
             ],
             "generationConfig": {"responseMimeType": "application/json"},
         }
-        try:
-            with httpx.Client(timeout=settings.gemini_timeout_seconds) as client:
-                resp = client.post(url, json=payload)
-                if resp.status_code in (400, 401, 403):
-                    detail = resp.json().get("error", {}).get("message", resp.text)
-                    raise OllamaUnavailableError(f"Gemini Vision error ({resp.status_code}): {detail}")
-                resp.raise_for_status()
-                data = resp.json()
-                parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts") or []
-                raw = "".join(str(p.get("text", "")) for p in parts).strip()
-        except OllamaUnavailableError:
-            raise
-        except Exception as exc:
-            raise OllamaUnavailableError(f"Gemini image extraction failed: {exc}") from exc
+        data = _gemini_post_with_fallback(payload, error_prefix="Gemini Vision error")
+        parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts") or []
+        raw = "".join(str(p.get("text", "")) for p in parts).strip()
     else:
         try:
             with httpx.Client(timeout=settings.ollama_timeout_seconds) as client:

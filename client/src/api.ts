@@ -154,10 +154,20 @@ export interface BacklogItem {
   chapter_title: string;
   subject_name: string;
   exam_date: string;
+  original_date?: string;
   difficulty: 1 | 2 | 3;
   unscheduled_minutes: number;
-  reason: 'overdue' | 'insufficient_capacity';
+  reason: 'overdue' | 'insufficient_capacity' | 'missed';
   message: string;
+}
+
+export interface RevisionBuffer {
+  subject_id: number;
+  subject_name: string;
+  exam_date: string;
+  revision_days: number;
+  start_date: string;
+  end_date: string;
 }
 
 export interface PlanResponse {
@@ -167,6 +177,7 @@ export interface PlanResponse {
   allocations: Allocation[];
   days: DaySummary[];
   backlog: BacklogItem[];
+  shortage_minutes?: number;
 }
 
 export interface DiffChange {
@@ -191,6 +202,8 @@ export interface PlanPreviewResponse {
     exam_date: string;
   }>;
   backlog: BacklogItem[];
+  shortage_minutes?: number;
+  revision_buffers?: RevisionBuffer[];
   warnings: string[];
   days: DaySummary[];
   summary: {
@@ -328,17 +341,36 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
-    const message =
-      typeof data.detail === 'string'
-        ? data.detail
-        : typeof data.error === 'string'
-          ? data.error
-          : `Request failed (${res.status})`;
+    let message = `Request failed (${res.status})`;
+    if (typeof data.detail === 'string') {
+      message = data.detail;
+    } else if (Array.isArray(data.detail)) {
+      const parts = data.detail
+        .map((item) => {
+          if (!item || typeof item !== 'object') return '';
+          const rec = item as { loc?: unknown[]; msg?: unknown };
+          const loc = Array.isArray(rec.loc) ? rec.loc.slice(1).join('.') : '';
+          const msg = typeof rec.msg === 'string' ? rec.msg : '';
+          return loc ? `${loc}: ${msg}` : msg;
+        })
+        .filter(Boolean);
+      if (parts.length > 0) message = parts.join('; ');
+    } else if (typeof data.error === 'string') {
+      message = data.error;
+    }
     const err = new Error(message) as Error & { status?: number };
     err.status = res.status;
     throw err;
   }
   return data as T;
+}
+
+export function localTodayIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }
 
 export const api = {
@@ -359,7 +391,31 @@ export const api = {
       verification: { sent: boolean; mode: string; dev_preview_url: string };
     }>('/auth/signup', { method: 'POST', body: JSON.stringify(input) }),
   signin: (input: { email: string; password: string }) =>
-    request<{ user: User }>('/auth/signin', { method: 'POST', body: JSON.stringify(input) }),
+    request<{
+      otp_required: boolean;
+      email: string;
+      challenge_token: string;
+      cooldown_seconds: number;
+      message: string;
+    }>('/auth/signin', { method: 'POST', body: JSON.stringify(input) }),
+  firebaseAuth: (input: { id_token: string; name?: string; load_sample?: boolean }) =>
+    request<{ user: User }>('/auth/firebase', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  verifySigninOtp: (input: { email: string; otp: string; challenge_token?: string }) =>
+    request<{ user: User }>('/auth/signin/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  resendSigninOtp: (input: { email: string; password: string }) =>
+    request<{
+      sent: boolean;
+      email: string;
+      challenge_token: string;
+      cooldown_seconds: number;
+      message: string;
+    }>('/auth/signin/resend-otp', { method: 'POST', body: JSON.stringify(input) }),
   signout: () => request<{ signed_out: boolean }>('/auth/signout', { method: 'POST' }),
   verifyEmail: (token: string) =>
     request<{ verified: boolean }>('/auth/verify-email', {
@@ -372,7 +428,13 @@ export const api = {
       { method: 'POST' },
     ),
   forgotPassword: (email: string) =>
-    request<{ message: string; mode: string; dev_preview_url: string }>('/auth/forgot-password', {
+    request<{
+      otp_sent: boolean;
+      email: string;
+      challenge_token: string;
+      cooldown_seconds: number;
+      message: string;
+    }>('/auth/forgot-password', {
       method: 'POST',
       body: JSON.stringify({ email }),
     }),
@@ -381,8 +443,21 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ token, new_password }),
     }),
+  resetPasswordOtp: (input: {
+    email: string;
+    otp: string;
+    new_password: string;
+    challenge_token?: string;
+  }) =>
+    request<{ reset: boolean; message: string }>('/auth/reset-password-otp', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
   updateProfile: (input: Partial<Pick<User, 'name' | 'university' | 'course' | 'semester' | 'default_daily_minutes'>>) =>
-    request<{ user: User }>('/auth/me', { method: 'PATCH', body: JSON.stringify(input) }),
+    request<{ user: User }>(`/auth/me?today=${encodeURIComponent(localTodayIso())}`, {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }),
 
   // AI status
   getAiStatus: () => request<OllamaStatus>('/ai/status'),
@@ -396,11 +471,27 @@ export const api = {
     semester?: string;
     exam_date: string;
     daily_study_limit?: number | null;
-  }) => request<Subject>('/subjects', { method: 'POST', body: JSON.stringify(input) }),
+  }) =>
+    request<Subject>(`/subjects?today=${encodeURIComponent(localTodayIso())}`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
   updateSubject: (id: number, input: Partial<Subject>) =>
-    request<Subject>(`/subjects/${id}`, { method: 'PATCH', body: JSON.stringify(input) }),
-  deleteSubject: (id: number) =>
-    request<{ deleted: boolean }>(`/subjects/${id}`, { method: 'DELETE' }),
+    request<Subject>(`/subjects/${id}?today=${encodeURIComponent(localTodayIso())}`, {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }),
+  deleteSubject: async (id: number) => {
+    const res = await request<{ deleted: boolean }>(`/subjects/${id}`, { method: 'DELETE' });
+    try {
+      for (const k of Object.keys(localStorage)) {
+        if (k.startsWith('studyquest_ws_v1_')) localStorage.removeItem(k);
+      }
+    } catch {
+      // ignore
+    }
+    return res;
+  },
 
   previewSyllabusText: (raw_text: string) =>
     request<{ raw_text: string; units: SyllabusUnitDraft[] }>('/syllabus/preview', {
@@ -489,6 +580,12 @@ export const api = {
               parser_notice?: string;
             },
           );
+        } else if (xhr.status === 413) {
+          reject(
+            new Error(
+              'PDF is larger than the 4.5 MB server upload limit. Please compress it or paste the syllabus text.',
+            ),
+          );
         } else {
           const msg =
             typeof data.detail === 'string'
@@ -497,12 +594,28 @@ export const api = {
           reject(new Error(msg));
         }
       };
-      xhr.onerror = () => reject(new Error('Network error while uploading PDF. Please retry.'));
+      xhr.onerror = () =>
+        reject(
+          new Error(
+            file.size > 4.4 * 1024 * 1024
+              ? 'File may exceed the 4.5 MB upload limit. Please upload a smaller PDF or paste the syllabus text.'
+              : 'Upload timed out or network failed while extracting PDF. Please retry.',
+          ),
+        );
       xhr.send(fd);
     });
   },
-  removeCurrentSyllabus: () =>
-    request<{ removed: boolean }>('/syllabus/current', { method: 'DELETE' }),
+  removeCurrentSyllabus: async () => {
+    const res = await request<{ removed: boolean }>('/syllabus/current', { method: 'DELETE' });
+    try {
+      for (const k of Object.keys(localStorage)) {
+        if (k.startsWith('studyquest_ws_v1_')) localStorage.removeItem(k);
+      }
+    } catch {
+      // ignore
+    }
+    return res;
+  },
   saveOnboardingSyllabus: (input: {
     university?: string;
     course?: string;
@@ -607,22 +720,66 @@ export const api = {
     request<{ default_daily_minutes: number; overrides: Array<{ date: string; minutes: number }> }>(
       '/availability',
     ),
+  restoreWorkspace: (input: {
+    default_daily_minutes: number;
+    overrides: Array<{ date: string; minutes: number }>;
+    subjects: Subject[];
+    recent_sessions: Array<{
+      chapter_title: string;
+      subject_name: string;
+      started_at: string;
+      ended_at: string;
+      minutes: number;
+    }>;
+    profile?: {
+      name?: string;
+      university?: string;
+      course?: string;
+      semester?: string;
+      default_daily_minutes?: number;
+    };
+  }) =>
+    request<{
+      restored: boolean;
+      user?: User;
+      subjects: Subject[];
+      availability: { default_daily_minutes: number; overrides: Array<{ date: string; minutes: number }> };
+      plan: PlanResponse;
+    }>('/workspace/restore', { method: 'POST', body: JSON.stringify(input) }),
   updateAvailability: (input: {
     default_daily_minutes?: number;
     date?: string;
     minutes?: number | null;
   }) => request('/availability', { method: 'PUT', body: JSON.stringify(input) }),
 
-  getPlan: () => request<PlanResponse>('/plan'),
-  previewPlan: (from_date?: string) =>
-    request<PlanPreviewResponse>('/plan/preview', {
+  getPlan: () => request<PlanResponse>(`/plan?today=${encodeURIComponent(localTodayIso())}`),
+  previewPlan: (
+    from_date?: string,
+    subject_ids?: number[],
+    options?: { prioritized_chapter_ids?: number[]; exam_dates?: Record<number, string> },
+  ) =>
+    request<PlanPreviewResponse>(`/plan/preview?today=${encodeURIComponent(localTodayIso())}`, {
       method: 'POST',
-      body: JSON.stringify(from_date ? { from_date } : {}),
+      body: JSON.stringify({
+        from_date: from_date || localTodayIso(),
+        ...(subject_ids ? { subject_ids } : {}),
+        ...(options?.prioritized_chapter_ids ? { prioritized_chapter_ids: options.prioritized_chapter_ids } : {}),
+        ...(options?.exam_dates ? { exam_dates: options.exam_dates } : {}),
+      }),
     }),
-  commitPlan: (from_date?: string) =>
-    request<{ committed: boolean; plan: PlanResponse }>('/plan/commit', {
+  commitPlan: (
+    from_date?: string,
+    subject_ids?: number[],
+    options?: { prioritized_chapter_ids?: number[]; exam_dates?: Record<number, string> },
+  ) =>
+    request<{ committed: boolean; plan: PlanResponse }>(`/plan/commit?today=${encodeURIComponent(localTodayIso())}`, {
       method: 'POST',
-      body: JSON.stringify(from_date ? { from_date } : {}),
+      body: JSON.stringify({
+        from_date: from_date || localTodayIso(),
+        ...(subject_ids ? { subject_ids } : {}),
+        ...(options?.prioritized_chapter_ids ? { prioritized_chapter_ids: options.prioritized_chapter_ids } : {}),
+        ...(options?.exam_dates ? { exam_dates: options.exam_dates } : {}),
+      }),
     }),
   toggleAllocation: (id: number, completed: boolean) =>
     request<{ id: number; completed: boolean }>(`/allocations/${id}`, {
@@ -638,7 +795,7 @@ export const api = {
     mark_complete?: boolean;
   }) => request('/sessions', { method: 'POST', body: JSON.stringify(input) }),
 
-  getProgress: () => request<ProgressResponse>('/progress'),
+  getProgress: () => request<ProgressResponse>(`/progress?today=${encodeURIComponent(localTodayIso())}`),
   loadSampleData: () => request<{ loaded: boolean }>('/sample-data', { method: 'POST' }),
   resetData: () => request<{ reset: boolean }>('/reset', { method: 'POST' }),
 };

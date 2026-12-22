@@ -7,6 +7,7 @@ interface MyPlanPageProps {
   busy: boolean;
   onPreviewReplan: (fromDate: string) => void;
   onToggleAllocation: (id: number, completed: boolean) => Promise<void>;
+  onCompleteBacklogChapter: (chapterId: number) => Promise<void>;
   onOpenChapter: (chapterId: number) => void;
   onOpenSyllabus: () => void;
 }
@@ -22,6 +23,7 @@ export function MyPlanPage({
   busy,
   onPreviewReplan,
   onToggleAllocation,
+  onCompleteBacklogChapter,
   onOpenChapter,
   onOpenSyllabus,
 }: MyPlanPageProps) {
@@ -47,15 +49,33 @@ export function MyPlanPage({
         </div>
       </div>
 
+      {(plan.shortage_minutes ?? 0) > 0 && (
+        <div className="banner banner-warning" style={{ marginBottom: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', width: '100%' }}>
+            <div>
+              <strong>
+                Not enough time before exam — short by {((plan.shortage_minutes ?? 0) / 60).toFixed(1).replace(/\.0$/, '')} hr(s) ({formatMinutes(plan.shortage_minutes ?? 0)})
+              </strong>
+              <div style={{ fontSize: 13, marginTop: 2 }}>
+                Raise your daily study limit in Settings or click Generate / Replan to prioritize topics.
+              </div>
+            </div>
+            <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => onPreviewReplan(plan.today)}>
+              Adjust Plan
+            </button>
+          </div>
+        </div>
+      )}
+
       {plan.backlog.length > 0 && (
         <div className="card" style={{ borderColor: 'var(--danger-border)' }}>
           <div className="card-header">
             <div>
               <h2 className="card-title-row" style={{ color: 'var(--danger)' }}>
-                Unscheduled Backlog ({plan.backlog.length})
+                Backlog ({plan.backlog.length})
               </h2>
               <p className="card-subtitle">
-                Work that cannot fit before the exam date with the current daily limit.
+                Scheduled tasks still incomplete after their planned date has passed.
               </p>
             </div>
             <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenSyllabus}>
@@ -64,19 +84,29 @@ export function MyPlanPage({
           </div>
           <div className="list">
             {plan.backlog.map((item) => (
-              <div key={`${item.chapter_id}-${item.reason}`} className="list-row">
+              <div key={`backlog-${item.chapter_id}`} className="list-row">
                 <div className="list-row-main">
                   <div className="list-row-title">
-                    <span>{item.chapter_title}</span>
-                    <span className={`badge ${item.reason === 'overdue' ? 'badge-danger' : 'badge-warning'}`}>
-                      {item.reason === 'overdue' ? 'Overdue' : 'Overflow'}
+                    <span>{item.subject_name} — {item.chapter_title}</span>
+                    <span className="badge badge-danger">
+                      {item.original_date ? `Planned ${formatShortDate(item.original_date)}` : 'Missed'}
                     </span>
                   </div>
                   <div className="list-row-meta">{item.message}</div>
                 </div>
-                <strong className="mono" style={{ color: 'var(--danger)' }}>
-                  {formatMinutes(item.unscheduled_minutes)}
-                </strong>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+                  <strong className="mono" style={{ color: 'var(--danger)' }}>
+                    {formatMinutes(item.unscheduled_minutes)}
+                  </strong>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={busy}
+                    onClick={() => void onCompleteBacklogChapter(item.chapter_id)}
+                  >
+                    Mark Complete
+                  </button>
+                </div>
               </div>
             ))}
           </div>

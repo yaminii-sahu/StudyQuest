@@ -76,14 +76,25 @@ export function SyllabusTreeEditor({ subjects, onChange }: SyllabusTreeEditorPro
                 placeholder="Code (e.g. CS201)"
                 style={{ width: 130, padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border-strong)', fontSize: 12.5 }}
               />
-              <input
-                aria-label={`Exam date for ${sub.name}`}
-                type="date"
-                value={sub.exam_date}
-                onChange={(e) => updateSubject(sIdx, { exam_date: e.target.value })}
-                style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border-strong)', fontSize: 12.5 }}
-                required
-              />
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <input
+                  aria-label={`Exam date for ${sub.name}`}
+                  type="date"
+                  value={sub.exam_date}
+                  onChange={(e) => updateSubject(sIdx, { exam_date: e.target.value })}
+                  style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border-strong)', fontSize: 12.5 }}
+                />
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--text-secondary)', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+                  <input
+                    type="checkbox"
+                    checked={!sub.exam_date}
+                    onChange={(e) => {
+                      if (e.target.checked) updateSubject(sIdx, { exam_date: '' });
+                    }}
+                  />
+                  No expected date
+                </label>
+              </div>
               {formatPagesBadge(sub.source_pages) && (
                 <span className="badge badge-neutral mono">{formatPagesBadge(sub.source_pages)}</span>
               )}

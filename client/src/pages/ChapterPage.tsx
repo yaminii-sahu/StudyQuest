@@ -178,7 +178,7 @@ export function ChapterPage({
           </button>
           <h1 style={{ marginTop: 4 }}>{chapter.title}</h1>
           <p>
-            {chapter.subject_name} · Exam {chapter.exam_date} · {difficultyLabel(chapter.difficulty)} ·{' '}
+            {chapter.subject_name} · {chapter.exam_date ? `Exam ${chapter.exam_date}` : 'No exam date'} · {difficultyLabel(chapter.difficulty)} ·{' '}
             {formatMinutes(chapter.remaining_minutes)} left
           </p>
         </div>

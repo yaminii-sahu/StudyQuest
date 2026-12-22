@@ -17,7 +17,7 @@ def connect(db_path: str | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(target, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
-    if target != ":memory:":
+    if target != ":memory:" and not target.startswith("/tmp"):
         conn.execute("PRAGMA journal_mode = WAL;")
     return conn
 
@@ -64,6 +64,21 @@ def init_schema(conn: sqlite3.Connection) -> None:
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS email_otps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            email TEXT NOT NULL,
+            purpose TEXT NOT NULL,
+            otp_hash TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 5,
+            expires_at TEXT NOT NULL,
+            used_at TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_email_otps_lookup ON email_otps(email, purpose, created_at);
+
         CREATE TABLE IF NOT EXISTS subjects (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
@@ -71,7 +86,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             university TEXT NOT NULL DEFAULT '',
             course TEXT NOT NULL DEFAULT '',
             semester TEXT NOT NULL DEFAULT '',
-            exam_date TEXT NOT NULL CHECK(length(exam_date) = 10),
+            exam_date TEXT NOT NULL DEFAULT '' CHECK(exam_date = '' OR length(exam_date) = 10),
             daily_study_limit INTEGER,
             syllabus_text TEXT NOT NULL DEFAULT '',
             marking_scheme_json TEXT,

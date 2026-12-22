@@ -1,6 +1,44 @@
 import { useEffect, useState } from 'react';
+import {
+  createUserWithEmailAndPassword,
+  getAdditionalUserInfo,
+  GoogleAuthProvider,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  updateProfile,
+} from 'firebase/auth';
 import { api, type AuthProviders, type User } from '../api.ts';
 import { CompassLogo, SleepingCatIllustration, SparkleStar } from '../components/Illustrations.tsx';
+import { auth } from '../firebase.ts';
+
+function formatFirebaseError(err: unknown): string {
+  const code = (err as { code?: string })?.code ?? '';
+  if (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/user-not-found'
+  ) {
+    return 'Invalid email or password.';
+  }
+  if (code === 'auth/email-already-in-use') {
+    return 'An account with this email already exists.';
+  }
+  if (code === 'auth/weak-password') {
+    return 'Password must be at least 8 characters.';
+  }
+  if (code === 'auth/invalid-email') {
+    return 'Please enter a valid email address.';
+  }
+  if (code === 'auth/too-many-requests') {
+    return 'Too many attempts. Please wait a moment and try again.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return 'This domain is not authorized in Firebase Console (Authentication → Settings → Authorized domains).';
+  }
+  return err instanceof Error ? err.message : 'Authentication failed.';
+}
 
 interface AuthPageProps {
   onAuthenticated: (
@@ -12,7 +50,7 @@ interface AuthPageProps {
   initialAuthError?: string | null;
 }
 
-type AuthMode = 'signin' | 'signup' | 'forgot' | 'reset';
+type AuthMode = 'signin' | 'signin_otp' | 'signup' | 'forgot' | 'forgot_otp' | 'reset';
 
 export function AuthPage({
   onAuthenticated,
@@ -27,12 +65,24 @@ export function AuthPage({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [otpCode, setOtpCode] = useState('');
+  const [otpEmail, setOtpEmail] = useState('');
+  const [otpChallenge, setOtpChallenge] = useState('');
+  const [cooldown, setCooldown] = useState(0);
   const [loadSample, setLoadSample] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(initialAuthError ?? null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [devLink, setDevLink] = useState<string | null>(null);
+  const [needsEmailVerify, setNeedsEmailVerify] = useState(false);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const id = window.setInterval(() => {
+      setCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [cooldown]);
 
   useEffect(() => {
     void api.getAuthProviders().then(setProviders).catch(() => setProviders(null));
@@ -55,21 +105,62 @@ export function AuthPage({
     setBusy(true);
     setError(null);
     setNotice(null);
-    setDevLink(null);
+    setNeedsEmailVerify(false);
+    const trimmedEmail = email.trim().toLowerCase();
     try {
       if (mode === 'signup') {
-        const res = await api.signup({ name, email, password, load_sample: loadSample });
-        onAuthenticated(res.user, {
-          isNewSignup: true,
-          verificationPreviewUrl: res.verification.dev_preview_url || undefined,
+        const trimmedName = name.trim();
+        if (!trimmedName) {
+          throw new Error('Full name is required.');
+        }
+        const cred = await createUserWithEmailAndPassword(auth, trimmedEmail, password);
+        await updateProfile(cred.user, { displayName: trimmedName });
+        await sendEmailVerification(cred.user);
+        const idToken = await cred.user.getIdToken(true);
+        const res = await api.firebaseAuth({
+          id_token: idToken,
+          name: trimmedName,
+          load_sample: loadSample,
         });
+        onAuthenticated(res.user, { isNewSignup: true });
       } else if (mode === 'signin') {
-        const res = await api.signin({ email, password });
+        const cred = await signInWithEmailAndPassword(auth, trimmedEmail, password);
+        await cred.user.reload();
+        if (!cred.user.emailVerified) {
+          setNeedsEmailVerify(true);
+          setCooldown(0);
+          setError(
+            'Please verify your email first. Check your inbox (and spam folder) for the Firebase verification link, then click Sign In again.',
+          );
+          return;
+        }
+        const idToken = await cred.user.getIdToken(true);
+        const res = await api.firebaseAuth({ id_token: idToken });
+        onAuthenticated(res.user);
+      } else if (mode === 'signin_otp') {
+        const res = await api.verifySigninOtp({
+          email: otpEmail || trimmedEmail,
+          otp: otpCode,
+          challenge_token: otpChallenge,
+        });
         onAuthenticated(res.user);
       } else if (mode === 'forgot') {
-        const res = await api.forgotPassword(email);
+        await sendPasswordResetEmail(auth, trimmedEmail);
+        setNotice(
+          `Password reset email sent to ${trimmedEmail}. Check your inbox (and spam folder), then sign in with your new password.`,
+        );
+        setMode('signin');
+      } else if (mode === 'forgot_otp') {
+        const res = await api.resetPasswordOtp({
+          email: otpEmail || trimmedEmail,
+          otp: otpCode,
+          new_password: newPassword,
+          challenge_token: otpChallenge,
+        });
         setNotice(res.message);
-        if (res.dev_preview_url) setDevLink(res.dev_preview_url);
+        setMode('signin');
+        setNewPassword('');
+        setOtpCode('');
       } else if (mode === 'reset' && initialResetToken) {
         const res = await api.resetPassword(initialResetToken, newPassword);
         setNotice(res.message);
@@ -77,7 +168,77 @@ export function AuthPage({
         setNewPassword('');
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed.');
+      setError(formatFirebaseError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleGoogleSignIn() {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    setNeedsEmailVerify(false);
+    try {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      const cred = await signInWithPopup(auth, provider);
+      const info = getAdditionalUserInfo(cred);
+      const idToken = await cred.user.getIdToken(true);
+      const res = await api.firebaseAuth({
+        id_token: idToken,
+        name: cred.user.displayName || '',
+        load_sample: loadSample,
+      });
+      onAuthenticated(res.user, { isNewSignup: Boolean(info?.isNewUser) });
+    } catch (err) {
+      const code = (err as { code?: string })?.code ?? '';
+      if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+        setError(formatFirebaseError(err));
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResendVerificationEmail() {
+    if (cooldown > 0 || busy) return;
+    const current = auth.currentUser;
+    if (!current) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await sendEmailVerification(current);
+      setCooldown(60);
+      setNotice(`Verification email resent to ${current.email}. Check your inbox or spam folder.`);
+    } catch (err) {
+      setError(formatFirebaseError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResendOtp() {
+    if (cooldown > 0 || busy) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      if (mode === 'signin_otp') {
+        const res = await api.resendSigninOtp({ email: otpEmail || email, password });
+        setOtpChallenge(res.challenge_token || '');
+        setCooldown(res.cooldown_seconds || 60);
+        setNotice(res.message);
+      } else if (mode === 'forgot_otp') {
+        const res = await api.forgotPassword(otpEmail || email);
+        setOtpChallenge(res.challenge_token || '');
+        setCooldown(res.cooldown_seconds || 60);
+        setNotice(res.message);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to resend OTP.');
     } finally {
       setBusy(false);
     }
@@ -186,25 +347,44 @@ export function AuthPage({
               {error}
             </div>
           )}
-          {devLink && (
-            <div className="banner banner-info" style={{ flexDirection: 'column', gap: 4 }}>
-              <strong>Local dev link (SMTP not configured):</strong>
-              <a href={devLink} style={{ color: 'var(--forest)', wordBreak: 'break-all', fontWeight: 600 }}>
-                {devLink}
-              </a>
+          {needsEmailVerify && (
+            <div style={{ marginBottom: 12, textAlign: 'center' }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={busy || cooldown > 0}
+                onClick={() => void handleResendVerificationEmail()}
+              >
+                {cooldown > 0 ? `Resend verification email (${cooldown}s)` : 'Resend verification email'}
+              </button>
             </div>
           )}
 
-          {/* Continue with Google (shown only when configured on the backend) */}
-          {(mode === 'signin' || mode === 'signup') && providers?.google_enabled && (
+          {/* Continue with Google (Firebase Auth) */}
+          {(mode === 'signin' || mode === 'signup') && (
             <div style={{ marginBottom: 14 }}>
-              <a
-                href="/api/auth/google/start"
+              <button
+                type="button"
                 className="btn btn-secondary"
-                style={{ width: '100%', padding: '10px 14px', textDecoration: 'none' }}
+                disabled={busy}
+                onClick={() => void handleGoogleSignIn()}
+                style={{
+                  width: '100%',
+                  padding: '10px 14px',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 10,
+                }}
               >
+                <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
+                  <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z" />
+                  <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z" />
+                  <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z" />
+                </svg>
                 <span>Continue with Google</span>
-              </a>
+              </button>
               <div style={{ textAlign: 'center', fontSize: 11.5, color: 'var(--text-muted)', marginTop: 10 }}>
                 or use your email and password
               </div>
@@ -257,7 +437,25 @@ export function AuthPage({
               </div>
             )}
 
-            {mode === 'reset' && (
+            {(mode === 'signin_otp' || mode === 'forgot_otp') && (
+              <div className="field">
+                <label htmlFor="auth-otp">6-digit verification code sent to {otpEmail || email}</label>
+                <input
+                  id="auth-otp"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]{6}"
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="Enter 6-digit OTP"
+                  autoComplete="one-time-code"
+                  required
+                />
+              </div>
+            )}
+
+            {(mode === 'reset' || mode === 'forgot_otp') && (
               <div className="field">
                 <label htmlFor="auth-new-pw">New password</label>
                 <input
@@ -294,13 +492,30 @@ export function AuthPage({
                 ? 'Please wait…'
                 : mode === 'signin'
                   ? 'Sign In'
-                  : mode === 'signup'
-                    ? 'Create Account'
-                    : mode === 'forgot'
-                      ? 'Send Reset Link'
-                      : 'Update Password'}
+                  : mode === 'signin_otp'
+                    ? 'Verify & Sign In'
+                    : mode === 'signup'
+                      ? 'Create Account'
+                      : mode === 'forgot'
+                        ? 'Send Reset Email'
+                        : mode === 'forgot_otp'
+                          ? 'Verify OTP & Reset Password'
+                          : 'Update Password'}
             </button>
           </form>
+
+          {(mode === 'signin_otp' || mode === 'forgot_otp') && (
+            <div style={{ marginTop: 10, textAlign: 'center' }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={busy || cooldown > 0}
+                onClick={() => void handleResendOtp()}
+              >
+                {cooldown > 0 ? `Resend OTP (${cooldown}s)` : 'Resend OTP'}
+              </button>
+            </div>
+          )}
 
           <div style={{ marginTop: 14, textAlign: 'center', fontSize: 13 }}>
             {mode === 'signin' && (
@@ -316,7 +531,7 @@ export function AuthPage({
                 Forgot your password?
               </button>
             )}
-            {(mode === 'forgot' || mode === 'reset') && (
+            {(mode === 'forgot' || mode === 'forgot_otp' || mode === 'reset' || mode === 'signin_otp') && (
               <button
                 type="button"
                 className="view-link"
@@ -324,7 +539,7 @@ export function AuthPage({
                   setMode('signin');
                   setError(null);
                   setNotice(null);
-                  setDevLink(null);
+                  setOtpCode('');
                 }}
               >
                 ← Back to Sign In

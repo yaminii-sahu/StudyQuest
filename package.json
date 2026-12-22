@@ -9,11 +9,15 @@
     "dev:client": "npm --prefix client run dev",
     "build": "npm --prefix client install && npm --prefix client run build",
     "start": "python -m uvicorn backend.main:app --host 127.0.0.1 --port 3005",
+    "desktop": "python desktop/app.py",
     "test": "python -m pytest tests/test_backend.py -v",
     "typecheck": "npm --prefix client run typecheck"
   },
   "engines": {
-    "node": "22.x"
+    "node": ">=22.0.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "firebase": "^13.5.1"
+  }
 }

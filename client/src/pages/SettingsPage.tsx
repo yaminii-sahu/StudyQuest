@@ -32,7 +32,19 @@ export function SettingsPage({
   const [aiStatus, setAiStatus] = useState<OllamaStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [confirmMode, setConfirmMode] = useState<'sample' | 'reset' | null>(null);
+
+  useEffect(() => {
+    setName(user.name);
+    setUniversity(user.university);
+    setCourse(user.course);
+    setSemester(user.semester);
+  }, [user]);
+
+  useEffect(() => {
+    setDefaultMins(String(availability.default_daily_minutes));
+  }, [availability.default_daily_minutes]);
 
   useEffect(() => {
     void api.getAiStatus().then(setAiStatus).catch(() => setAiStatus(null));
@@ -42,6 +54,7 @@ export function SettingsPage({
     e.preventDefault();
     setBusy(true);
     setFeedback(null);
+    setSaveError(null);
     try {
       await onUpdateProfile({
         name: name.trim(),
@@ -50,7 +63,9 @@ export function SettingsPage({
         semester: semester.trim(),
         default_daily_minutes: Number(defaultMins),
       });
-      setFeedback('Profile and daily study limit saved.');
+      setFeedback('Saved! Profile and daily study limit updated.');
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Failed to save profile.');
     } finally {
       setBusy(false);
     }
@@ -61,11 +76,14 @@ export function SettingsPage({
     if (!overrideDate) return;
     setBusy(true);
     setFeedback(null);
+    setSaveError(null);
     try {
       await onUpsertOverride(overrideDate, Number(overrideMins));
       setOverrideDate('');
       setOverrideMins('0');
-      setFeedback('Per-date override saved.');
+      setFeedback('Saved! Per-date override updated.');
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Failed to save override.');
     } finally {
       setBusy(false);
     }
@@ -75,6 +93,7 @@ export function SettingsPage({
     if (!confirmMode) return;
     setBusy(true);
     setFeedback(null);
+    setSaveError(null);
     try {
       if (confirmMode === 'sample') {
         await onLoadSampleData();
@@ -85,6 +104,8 @@ export function SettingsPage({
         setFeedback('Your account data has been cleared.');
       }
       setConfirmMode(null);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Action failed.');
     } finally {
       setBusy(false);
     }
@@ -103,6 +124,7 @@ export function SettingsPage({
       </div>
 
       {feedback && <div className="banner banner-success">{feedback}</div>}
+      {saveError && <div className="banner banner-error">{saveError}</div>}
 
       {/* Ollama Status */}
       <div className="card">

@@ -132,12 +132,12 @@ export function ProgressPage({ progress, onOpenSyllabus, onOpenChapter }: Progre
                   <div className="list-row-main">
                     <div className="list-row-title">
                       <span>{sub.subject_name}</span>
-                      <span className={`badge ${sub.days_until_exam <= 0 ? 'badge-danger' : sub.days_until_exam <= 5 ? 'badge-warning' : 'badge-primary'}`}>
-                        {getDaysLabel(sub.days_until_exam)}
+                      <span className={`badge ${sub.days_until_exam < 0 ? 'badge-neutral' : sub.days_until_exam === 0 ? 'badge-danger' : sub.days_until_exam <= 5 ? 'badge-warning' : 'badge-primary'}`}>
+                        {sub.days_until_exam < 0 ? 'No exam date' : getDaysLabel(sub.days_until_exam)}
                       </span>
                     </div>
                     <div className="list-row-meta">
-                      <span>Exam: {formatShortDate(sub.exam_date)}</span>
+                      <span>Exam: {sub.exam_date ? formatShortDate(sub.exam_date) : 'Not set'}</span>
                       <span>{sub.completed_chapters}/{sub.total_chapters} chapters done</span>
                       <span>Logged: {formatMinutes(sub.logged_minutes)}</span>
                       <span>Remaining: {formatMinutes(sub.remaining_minutes)}</span>
@@ -163,7 +163,7 @@ export function ProgressPage({ progress, onOpenSyllabus, onOpenChapter }: Progre
 
         {progress.recent_sessions.length === 0 ? (
           <p style={{ margin: 0, fontSize: 13, color: 'var(--text-muted)' }}>
-            No completed sessions logged yet. Start a Pomodoro timer on the Dashboard!
+            No completed sessions logged yet. Start a Focus timer on the Dashboard!
           </p>
         ) : (
           <div className="list">

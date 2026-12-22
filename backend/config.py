@@ -13,12 +13,21 @@ load_dotenv(BASE_DIR / ".env")
 
 class Settings:
     def __init__(self) -> None:
+        is_vercel = bool(
+            os.getenv("VERCEL")
+            or os.getenv("VERCEL_ENV")
+            or str(BASE_DIR).startswith("/var/task")
+        )
+        self.is_vercel: bool = is_vercel
         default_db = (
             "/tmp/studyquest.db"
-            if os.getenv("VERCEL")
+            if is_vercel
             else str(BASE_DIR / "data" / "studyquest.db")
         )
-        self.db_path: str = os.getenv("STUDYQUEST_DB_PATH", default_db)
+        configured_db = os.getenv("STUDYQUEST_DB_PATH", "").strip()
+        if is_vercel and configured_db and not configured_db.startswith("/tmp/"):
+            configured_db = ""
+        self.db_path: str = configured_db or default_db
         self.port: int = int(os.getenv("STUDYQUEST_PORT", "3005"))
         vercel_url = os.getenv("VERCEL_URL", "").strip()
         default_base_url = (
@@ -34,6 +43,11 @@ class Settings:
         self.cookie_secure: bool = (
             os.getenv("STUDYQUEST_COOKIE_SECURE", "false").lower() == "true"
         )
+        self.session_secret: str = (
+            os.getenv("STUDYQUEST_SESSION_SECRET", "").strip()
+            or os.getenv("GEMINI_API_KEY", "").strip()
+            or "studyquest-local-dev-secret"
+        )
 
         # Google OAuth 2.0
         self.google_client_id: str = os.getenv("GOOGLE_CLIENT_ID", "").strip()
@@ -41,6 +55,9 @@ class Settings:
         self.google_redirect_uri: str = os.getenv(
             "GOOGLE_REDIRECT_URI",
             f"{self.app_base_url}/api/auth/google/callback",
+        ).strip()
+        self.firebase_web_api_key: str = os.getenv(
+            "FIREBASE_WEB_API_KEY", "AIzaSyAKYo79VWbpl-U6six5UXPNTQXhdHkObs4"
         ).strip()
 
         # Optional SMTP for verification & password-reset emails
@@ -52,11 +69,11 @@ class Settings:
         self.smtp_use_tls: bool = os.getenv("SMTP_USE_TLS", "true").lower() == "true"
 
         # AI Provider: "auto" (uses Gemini when GEMINI_API_KEY is set, else Ollama), "gemini", or "ollama"
-        self.ai_provider: str = os.getenv("AI_PROVIDER", "auto").strip().lower()
+        self.ai_provider: str = os.getenv("AI_PROVIDER", "auto").strip().lstrip("\ufeff").lower()
 
         # Google Gemini API (backend-only — never exposed to frontend)
-        self.gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
-        self.gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+        self.gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip().lstrip("\ufeff")
+        self.gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip().lstrip("\ufeff")
         self.gemini_timeout_seconds: float = float(
             os.getenv("GEMINI_TIMEOUT_SECONDS", "60")
         )

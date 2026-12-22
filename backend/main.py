@@ -22,16 +22,20 @@ try:
         consume_auth_token,
         consume_oauth_state,
         create_auth_token,
+        create_email_otp,
         create_oauth_state,
         create_session,
         delete_session,
         extract_token,
+        get_user_from_token,
         hash_password,
         invalidate_all_user_sessions,
+        mark_email_otp_failed_delivery,
         require_user,
         serialize_user_row,
         set_session_cookie,
         utc_now_iso,
+        verify_email_otp,
         verify_password,
     )
     from backend.config import settings
@@ -45,7 +49,7 @@ try:
         parse_pages_deterministically,
         parse_syllabus_preview,
     )
-    from backend.mailer import send_auth_email
+    from backend.mailer import EmailDeliveryError, send_auth_email, send_otp_email
     from backend.ollama_client import (
         OllamaUnavailableError,
         ask_doubt_assistant,
@@ -69,16 +73,20 @@ except ModuleNotFoundError:
         consume_auth_token,
         consume_oauth_state,
         create_auth_token,
+        create_email_otp,
         create_oauth_state,
         create_session,
         delete_session,
         extract_token,
+        get_user_from_token,
         hash_password,
         invalidate_all_user_sessions,
+        mark_email_otp_failed_delivery,
         require_user,
         serialize_user_row,
         set_session_cookie,
         utc_now_iso,
+        verify_email_otp,
         verify_password,
     )
     from config import settings
@@ -92,7 +100,7 @@ except ModuleNotFoundError:
         parse_pages_deterministically,
         parse_syllabus_preview,
     )
-    from mailer import send_auth_email
+    from mailer import EmailDeliveryError, send_auth_email, send_otp_email
     from ollama_client import (
         OllamaUnavailableError,
         ask_doubt_assistant,
@@ -143,6 +151,25 @@ class ResetPasswordBody(BaseModel):
     new_password: str = Field(min_length=8, max_length=128)
 
 
+class VerifyOtpBody(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    otp: str = Field(min_length=6, max_length=6)
+    challenge_token: str = Field(default="", max_length=2048)
+
+
+class ResetPasswordOtpBody(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    otp: str = Field(min_length=6, max_length=6)
+    new_password: str = Field(min_length=8, max_length=128)
+    challenge_token: str = Field(default="", max_length=2048)
+
+
+class FirebaseAuthBody(BaseModel):
+    id_token: str = Field(min_length=20)
+    name: str = Field(default="", max_length=120)
+    load_sample: bool = False
+
+
 class ProfilePatchBody(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     university: str | None = Field(default=None, max_length=160)
@@ -156,7 +183,7 @@ class SubjectCreateBody(BaseModel):
     university: str = Field(default="", max_length=160)
     course: str = Field(default="", max_length=160)
     semester: str = Field(default="", max_length=80)
-    exam_date: str
+    exam_date: str = Field(default="")
     daily_study_limit: int | None = Field(default=None, ge=0, le=960)
 
 
@@ -185,16 +212,16 @@ class SyllabusPreviewBody(BaseModel):
 
 
 class SyllabusTopicDraft(BaseModel):
-    title: str = Field(min_length=1, max_length=240)
+    title: str = Field(min_length=1, max_length=500)
     source_pages: list[int] = Field(default_factory=list)
     ambiguous: bool = False
     ambiguity_reason: str = ""
 
 
 class SyllabusChapterDraft(BaseModel):
-    title: str = Field(min_length=1, max_length=200)
+    title: str = Field(min_length=1, max_length=400)
     syllabus_excerpt: str = Field(default="")
-    estimated_minutes: int = Field(default=60, ge=5, le=1200)
+    estimated_minutes: int = Field(default=60, ge=5, le=1440)
     difficulty: int = Field(default=2, ge=1, le=3)
     source_pages: list[int] = Field(default_factory=list)
     ambiguous: bool = False
@@ -204,7 +231,7 @@ class SyllabusChapterDraft(BaseModel):
 
 class SyllabusUnitDraft(BaseModel):
     number: str = Field(default="")
-    title: str = Field(min_length=1, max_length=200)
+    title: str = Field(min_length=1, max_length=400)
     source_pages: list[int] = Field(default_factory=list)
     ambiguous: bool = False
     ambiguity_reason: str = ""
@@ -219,23 +246,39 @@ class SyllabusSaveBody(BaseModel):
 
 
 class OnboardingSubjectDraft(BaseModel):
-    name: str = Field(min_length=1, max_length=140)
-    subject_code: str = Field(default="", max_length=40)
+    name: str = Field(min_length=1, max_length=300)
+    subject_code: str = Field(default="", max_length=100)
     source_pages: list[int] = Field(default_factory=list)
-    exam_date: str
-    daily_study_limit: int | None = Field(default=None, ge=0, le=960)
+    exam_date: str = Field(default="")
+    daily_study_limit: int | None = Field(default=None, ge=0, le=1440)
     raw_text: str = Field(default="")
     marking_scheme: list[MarkingSchemeEntry] = Field(default_factory=list)
     units: list[SyllabusUnitDraft] = Field(default_factory=list)
 
 
 class OnboardingSaveBody(BaseModel):
-    university: str = Field(default="", max_length=160)
-    course: str = Field(default="", max_length=160)
-    semester: str = Field(default="", max_length=80)
-    default_daily_minutes: int = Field(default=180, ge=0, le=960)
+    university: str = Field(default="", max_length=240)
+    course: str = Field(default="", max_length=240)
+    semester: str = Field(default="", max_length=120)
+    default_daily_minutes: int = Field(default=180, ge=0, le=1440)
     replace_existing: bool = False
     subjects: list[OnboardingSubjectDraft] = Field(min_length=1)
+
+
+class WorkspaceRestoreSession(BaseModel):
+    chapter_title: str
+    subject_name: str
+    started_at: str
+    ended_at: str
+    minutes: int = Field(ge=1, le=600)
+
+
+class WorkspaceRestoreBody(BaseModel):
+    default_daily_minutes: int = Field(default=180, ge=0, le=1440)
+    overrides: list[dict[str, Any]] = Field(default_factory=list)
+    subjects: list[dict[str, Any]] = Field(default_factory=list)
+    recent_sessions: list[WorkspaceRestoreSession] = Field(default_factory=list)
+    profile: dict[str, Any] | None = None
 
 
 class ChapterCreateBody(BaseModel):
@@ -271,6 +314,9 @@ class AvailabilityPutBody(BaseModel):
 class PlanActionBody(BaseModel):
     from_date: str | None = None
     exclude_exam_day: bool = True
+    subject_ids: list[int] | None = None
+    prioritized_chapter_ids: list[int] | None = None
+    exam_dates: dict[int, str] | None = None
 
 
 class AllocationPatchBody(BaseModel):
@@ -302,14 +348,24 @@ class QuizSubmitBody(BaseModel):
     answers: list[int]
 
 
-def _validate_iso_date(value: str) -> str:
+def _validate_iso_date(value: str, *, allow_empty: bool = False) -> str:
+    cleaned = value.strip()
+    if allow_empty and not cleaned:
+        return ""
     try:
-        date.fromisoformat(value)
+        date.fromisoformat(cleaned)
     except ValueError as exc:
         raise HTTPException(
             status_code=400, detail=f"Invalid date '{value}'. Expected YYYY-MM-DD."
         ) from exc
-    return value
+    return cleaned
+
+
+def _validate_exam_date_not_past(value: str, today_iso: str) -> str:
+    cleaned = _validate_iso_date(value, allow_empty=True)
+    if cleaned and cleaned < today_iso:
+        raise HTTPException(status_code=400, detail="Exam date cannot be in the past.")
+    return cleaned
 
 
 def _validate_email(email: str) -> str:
@@ -451,10 +507,60 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def _get_effective_daily_limit(conn: sqlite3.Connection, user: dict[str, Any]) -> int:
         return int(user["default_daily_minutes"])
 
+    def _get_scheduled_subject_ids(conn: sqlite3.Connection, uid: int) -> set[int]:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT c.subject_id
+            FROM allocations a
+            JOIN chapters c ON c.id = a.chapter_id
+            WHERE a.user_id = ?
+            """,
+            (uid,),
+        ).fetchall()
+        return {int(r["subject_id"]) for r in rows}
+
+    def _rebuild_future_allocations(
+        conn: sqlite3.Connection,
+        user: dict[str, Any],
+        from_date: str,
+        subject_ids: list[int] | None = None,
+        exclude_exam_day: bool = True,
+        prioritized_chapter_ids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        uid = int(user["id"])
+        preview = _build_plan_preview(
+            conn,
+            user,
+            from_date,
+            exclude_exam_day,
+            subject_ids,
+            prioritized_chapter_ids=prioritized_chapter_ids,
+        )
+        completed_today_or_future = {
+            int(r["chapter_id"])
+            for r in conn.execute(
+                "SELECT chapter_id FROM allocations WHERE user_id = ? AND date >= ? AND completed = 1",
+                (uid, from_date),
+            ).fetchall()
+        }
+        conn.execute(
+            "DELETE FROM allocations WHERE user_id = ? AND date >= ? AND completed = 0",
+            (uid, from_date),
+        )
+        for a in preview["proposed_allocations"]:
+            if int(a["chapter_id"]) in completed_today_or_future:
+                continue
+            conn.execute(
+                "INSERT INTO allocations (user_id, chapter_id, date, minutes, completed) VALUES (?, ?, ?, ?, 0)",
+                (uid, a["chapter_id"], a["date"], a["minutes"]),
+            )
+        return preview
+
     def _build_plan_response(conn: sqlite3.Connection, user: dict[str, Any], active_today: str) -> dict[str, Any]:
         uid = int(user["id"])
         default_limit = _get_effective_daily_limit(conn, user)
         avail_map = _get_availability_map(conn, uid)
+        scheduled_subject_ids = _get_scheduled_subject_ids(conn, uid)
         alloc_rows = conn.execute(
             """
             SELECT a.id, a.chapter_id, a.date, a.minutes, a.completed,
@@ -502,10 +608,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 )
 
         subj_rows = conn.execute(
-            "SELECT exam_date FROM subjects WHERE user_id = ?", (uid,)
+            "SELECT id, exam_date FROM subjects WHERE user_id = ?", (uid,)
         ).fetchall()
         for s in subj_rows:
-            if str(s["exam_date"]) > max_date:
+            if int(s["id"]) in scheduled_subject_ids and str(s["exam_date"]) > max_date:
                 max_date = str(s["exam_date"])
 
         span = min(max(diff_days_iso(min_date, max_date), 0), 120)
@@ -524,41 +630,53 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 }
             )
 
-        ch_rows = conn.execute(
-            """
-            SELECT c.id, c.subject_id, c.title, s.name AS subject_name, s.exam_date,
-                   c.remaining_minutes, c.difficulty, c.status
-            FROM chapters c
-            JOIN subjects s ON s.id = c.subject_id
-            WHERE c.user_id = ?
-            """,
-            (uid,),
-        ).fetchall()
         backlog = []
-        for ch in ch_rows:
-            if ch["status"] == "completed" or int(ch["remaining_minutes"]) <= 0:
+        seen_backlog_chapters: set[int] = set()
+        for a in allocations:
+            if a["subject_id"] not in scheduled_subject_ids:
                 continue
-            unscheduled = max(0, int(ch["remaining_minutes"]) - scheduled_by_chapter.get(int(ch["id"]), 0))
-            if unscheduled > 0:
-                overdue = add_days_iso(str(ch["exam_date"]), -1) < active_today
-                backlog.append(
-                    {
-                        "chapter_id": int(ch["id"]),
-                        "subject_id": int(ch["subject_id"]),
-                        "chapter_title": str(ch["title"]),
-                        "subject_name": str(ch["subject_name"]),
-                        "exam_date": str(ch["exam_date"]),
-                        "difficulty": int(ch["difficulty"]),
-                        "unscheduled_minutes": unscheduled,
-                        "reason": "overdue" if overdue else "insufficient_capacity",
-                        "message": (
-                            f'"{ch["title"]}" ({ch["subject_name"]}) exam is on {ch["exam_date"]} '
-                            "with no study days left before the exam."
-                            if overdue
-                            else f'{unscheduled} min of "{ch["title"]}" ({ch["subject_name"]}) is not scheduled before {ch["exam_date"]}.'
-                        ),
-                    }
-                )
+            if a["date"] >= active_today:
+                continue
+            if a["completed"] or a["chapter_status"] == "completed":
+                continue
+            cid = int(a["chapter_id"])
+            if cid in seen_backlog_chapters:
+                continue
+            seen_backlog_chapters.add(cid)
+            backlog.append(
+                {
+                    "chapter_id": cid,
+                    "subject_id": int(a["subject_id"]),
+                    "chapter_title": str(a["chapter_title"]),
+                    "subject_name": str(a["subject_name"]),
+                    "original_date": str(a["date"]),
+                    "exam_date": str(a["exam_date"]),
+                    "difficulty": int(a["difficulty"]),
+                    "unscheduled_minutes": int(a["remaining_minutes"]),
+                    "reason": "missed",
+                    "message": f'"{a["chapter_title"]}" ({a["subject_name"]}) was scheduled for {a["date"]}.',
+                }
+            )
+
+        future_incomplete_by_chapter: dict[int, int] = {}
+        for a in allocations:
+            if a["date"] >= active_today and not a["completed"]:
+                cid = int(a["chapter_id"])
+                future_incomplete_by_chapter[cid] = future_incomplete_by_chapter.get(cid, 0) + int(a["minutes"])
+
+        shortage_minutes = 0
+        if scheduled_subject_ids:
+            rem_rows = conn.execute(
+                "SELECT id, subject_id, remaining_minutes, status FROM chapters WHERE user_id = ?",
+                (uid,),
+            ).fetchall()
+            for r in rem_rows:
+                if int(r["subject_id"]) not in scheduled_subject_ids or r["status"] == "completed":
+                    continue
+                rem = int(r["remaining_minutes"])
+                sched = future_incomplete_by_chapter.get(int(r["id"]), 0)
+                if rem > sched:
+                    shortage_minutes += rem - sched
 
         return {
             "today": active_today,
@@ -567,6 +685,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "allocations": allocations,
             "days": days,
             "backlog": backlog,
+            "shortage_minutes": shortage_minutes,
         }
 
     def _build_plan_preview(
@@ -574,6 +693,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
         user: dict[str, Any],
         from_date: str,
         exclude_exam_day: bool,
+        subject_ids: list[int] | None = None,
+        prioritized_chapter_ids: list[int] | None = None,
+        exam_dates_override: dict[int, str] | None = None,
     ) -> dict[str, Any]:
         uid = int(user["id"])
         default_limit = _get_effective_daily_limit(conn, user)
@@ -589,12 +711,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
             """,
             (uid,),
         ).fetchall()
+        chapters_list = [dict(r) for r in ch_rows]
+        if subject_ids is not None:
+            allowed = set(subject_ids)
+            chapters_list = [c for c in chapters_list if int(c["subject_id"]) in allowed]
+        if exam_dates_override:
+            for sid, ex_val in exam_dates_override.items():
+                _validate_exam_date_not_past(ex_val, from_date)
+            for c in chapters_list:
+                sid = int(c["subject_id"])
+                if sid in exam_dates_override:
+                    c["exam_date"] = exam_dates_override[sid].strip()
         sched = generate_schedule(
             from_date=from_date,
             default_daily_minutes=default_limit,
             availability_by_date=avail_map,
-            chapters=[dict(r) for r in ch_rows],
+            chapters=chapters_list,
             exclude_exam_day=exclude_exam_day,
+            prioritized_chapter_ids=prioritized_chapter_ids,
         )
         past_count = conn.execute(
             "SELECT COUNT(*) AS cnt FROM allocations WHERE user_id = ? AND date < ?",
@@ -621,6 +755,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "from_date": from_date,
             "proposed_allocations": sched["allocations"],
             "backlog": sched["backlog"],
+            "shortage_minutes": sched.get("shortage_minutes", 0),
+            "revision_buffers": sched.get("revision_buffers", []),
             "warnings": sched["warnings"],
             "days": sched["days"],
             "summary": summary,
@@ -758,8 +894,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
         set_session_cookie(redirect, raw_token)
         return redirect
 
+    def _request_base_url(request: Request) -> str:
+        proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+        if host and host != "testserver":
+            return f"{proto}://{host}".rstrip("/")
+        return settings.app_base_url
+
     @app.post("/api/auth/signup", status_code=201)
-    def signup(body: SignUpBody, response: Response, conn: sqlite3.Connection = Depends(db_dep)):
+    def signup(body: SignUpBody, request: Request, response: Response, conn: sqlite3.Connection = Depends(db_dep)):
         email = _validate_email(body.email)
         name = body.name.strip()
         if not name:
@@ -785,7 +928,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             load_sample_data_for_user(conn, user_id)
 
         verify_token = create_auth_token(conn, user_id, "verify_email", ttl_hours=24)
-        verify_url = f"{settings.app_base_url}/?verify_token={verify_token}"
+        verify_url = f"{_request_base_url(request)}/?verify_token={verify_token}"
         email_info = send_auth_email(
             to_email=email,
             subject="Verify your StudyQuest email",
@@ -810,23 +953,29 @@ def create_app(db_path: str | None = None) -> FastAPI:
         }
 
     @app.post("/api/auth/verify-email")
-    def verify_email(body: TokenBody, conn: sqlite3.Connection = Depends(db_dep)):
+    def verify_email(body: TokenBody, request: Request, response: Response, conn: sqlite3.Connection = Depends(db_dep)):
         user_id = consume_auth_token(conn, body.token, "verify_email")
         if user_id is None:
             raise HTTPException(status_code=400, detail="Verification link is invalid or expired.")
         conn.execute("UPDATE users SET email_verified = 1 WHERE id = ?", (user_id,))
         conn.commit()
+        if settings.is_vercel:
+            current_user = get_user_from_token(conn, extract_token(request))
+            if current_user and int(current_user["id"]) == user_id:
+                token, _ = create_session(conn, user_id)
+                set_session_cookie(response, token)
         return {"verified": True}
 
     @app.post("/api/auth/resend-verification")
     def resend_verification(
+        request: Request,
         user: dict[str, Any] = Depends(user_dep),
         conn: sqlite3.Connection = Depends(db_dep),
     ):
         if user.get("email_verified"):
             return {"sent": False, "already_verified": True, "dev_preview_url": ""}
         verify_token = create_auth_token(conn, int(user["id"]), "verify_email", ttl_hours=24)
-        verify_url = f"{settings.app_base_url}/?verify_token={verify_token}"
+        verify_url = f"{_request_base_url(request)}/?verify_token={verify_token}"
         email_info = send_auth_email(
             to_email=str(user["email"]),
             subject="Verify your StudyQuest email",
@@ -845,23 +994,28 @@ def create_app(db_path: str | None = None) -> FastAPI:
         row = conn.execute(
             "SELECT id, email, auth_provider FROM users WHERE email = ?", (email,)
         ).fetchone()
-        dev_url = ""
-        mode = "smtp" if settings.smtp_enabled else "dev_log"
-        # Always return a generic message to avoid revealing whether an account exists
-        if row is not None and str(row["auth_provider"]) == "password":
-            reset_token = create_auth_token(conn, int(row["id"]), "reset_password", ttl_hours=2)
-            reset_url = f"{settings.app_base_url}/?reset_token={reset_token}"
-            info = send_auth_email(
-                to_email=str(row["email"]),
-                subject="Reset your StudyQuest password",
-                body_text="Use the link below to reset your StudyQuest password (valid for 2 hours):",
-                action_url=reset_url,
-            )
-            dev_url = str(info["dev_preview_url"])
+        challenge = ""
+        if row is not None:
+            uid = int(row["id"])
+            code, otp_id, challenge = create_email_otp(conn, uid, str(row["email"]), "reset_password")
+            try:
+                send_otp_email(to_email=str(row["email"]), code=code, purpose="reset_password")
+            except EmailDeliveryError as exc:
+                mark_email_otp_failed_delivery(conn, otp_id)
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+        else:
+            # Verify email delivery is configured so missing SMTP fails clearly rather than silently
+            if not settings.smtp_host or not settings.smtp_user or not settings.smtp_password:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Email delivery is not configured on the server. Set SMTP_HOST, SMTP_PORT, SMTP_USER, and SMTP_PASSWORD.",
+                )
         return {
-            "message": "If a password-based account exists for that email, a reset link has been sent.",
-            "mode": mode,
-            "dev_preview_url": dev_url,
+            "otp_sent": True,
+            "email": email,
+            "challenge_token": challenge,
+            "cooldown_seconds": 60,
+            "message": "If an account exists for that email, a 6-digit password reset code has been sent.",
         }
 
     @app.post("/api/auth/reset-password")
@@ -877,8 +1031,26 @@ def create_app(db_path: str | None = None) -> FastAPI:
         conn.commit()
         return {"reset": True, "message": "Password updated. Please sign in with your new password."}
 
+    @app.post("/api/auth/reset-password-otp")
+    def reset_password_otp(body: ResetPasswordOtpBody, conn: sqlite3.Connection = Depends(db_dep)):
+        email = _validate_email(body.email)
+        user_id = verify_email_otp(
+            conn,
+            email,
+            body.otp,
+            "reset_password",
+            body.challenge_token or None,
+        )
+        conn.execute(
+            "UPDATE users SET password_hash = ?, auth_provider = 'password', email_verified = 1 WHERE id = ?",
+            (hash_password(body.new_password), user_id),
+        )
+        invalidate_all_user_sessions(conn, user_id)
+        conn.commit()
+        return {"reset": True, "message": "Password updated. Please sign in with your new password."}
+
     @app.post("/api/auth/signin")
-    def signin(body: SignInBody, response: Response, conn: sqlite3.Connection = Depends(db_dep)):
+    def signin(body: SignInBody, conn: sqlite3.Connection = Depends(db_dep)):
         email = _validate_email(body.email)
         row = conn.execute(
             "SELECT * FROM users WHERE email = ?", (email,)
@@ -886,9 +1058,141 @@ def create_app(db_path: str | None = None) -> FastAPI:
         if row is None or not verify_password(body.password, str(row["password_hash"])):
             raise HTTPException(status_code=401, detail="Invalid email or password.")
 
-        token, _ = create_session(conn, int(row["id"]))
+        uid = int(row["id"])
+        code, otp_id, challenge = create_email_otp(conn, uid, email, "signin")
+        try:
+            send_otp_email(to_email=email, code=code, purpose="signin")
+        except EmailDeliveryError as exc:
+            mark_email_otp_failed_delivery(conn, otp_id)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        return {
+            "otp_required": True,
+            "email": email,
+            "challenge_token": challenge,
+            "cooldown_seconds": 60,
+            "message": "A 6-digit verification code has been sent to your email.",
+        }
+
+    @app.post("/api/auth/signin/resend-otp")
+    def signin_resend_otp(body: SignInBody, conn: sqlite3.Connection = Depends(db_dep)):
+        email = _validate_email(body.email)
+        row = conn.execute(
+            "SELECT * FROM users WHERE email = ?", (email,)
+        ).fetchone()
+        if row is None or not verify_password(body.password, str(row["password_hash"])):
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+        uid = int(row["id"])
+        code, otp_id, challenge = create_email_otp(conn, uid, email, "signin")
+        try:
+            send_otp_email(to_email=email, code=code, purpose="signin")
+        except EmailDeliveryError as exc:
+            mark_email_otp_failed_delivery(conn, otp_id)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        return {
+            "sent": True,
+            "email": email,
+            "challenge_token": challenge,
+            "cooldown_seconds": 60,
+            "message": "A new 6-digit verification code has been sent to your email.",
+        }
+
+    @app.post("/api/auth/signin/verify-otp")
+    def signin_verify_otp(body: VerifyOtpBody, response: Response, conn: sqlite3.Connection = Depends(db_dep)):
+        email = _validate_email(body.email)
+        user_id = verify_email_otp(
+            conn,
+            email,
+            body.otp,
+            "signin",
+            body.challenge_token or None,
+        )
+        conn.execute("UPDATE users SET email_verified = 1 WHERE id = ?", (user_id,))
+        conn.commit()
+        user_row = conn.execute(
+            "SELECT id, name, email, auth_provider, email_verified, university, course, semester, default_daily_minutes, created_at FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        if user_row is None:
+            raise HTTPException(status_code=401, detail="Account not found.")
+        token, _ = create_session(conn, user_id)
         set_session_cookie(response, token)
-        return {"user": serialize_user_row(row)}
+        return {"user": serialize_user_row(user_row)}
+
+    @app.post("/api/auth/firebase")
+    def firebase_auth(
+        body: FirebaseAuthBody,
+        response: Response,
+        conn: sqlite3.Connection = Depends(db_dep),
+    ):
+        try:
+            lookup_resp = httpx.post(
+                f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={settings.firebase_web_api_key}",
+                json={"idToken": body.id_token},
+                timeout=15.0,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not verify Firebase session: {exc}",
+            ) from exc
+
+        if lookup_resp.status_code != 200:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or expired Firebase session. Please sign in again.",
+            )
+        fb_users = lookup_resp.json().get("users") or []
+        if not fb_users:
+            raise HTTPException(
+                status_code=401,
+                detail="Firebase account not found.",
+            )
+        fb_user = fb_users[0]
+        email = _validate_email(str(fb_user.get("email", "")))
+        email_verified = bool(fb_user.get("emailVerified", False))
+        display_name = (
+            body.name.strip()
+            or str(fb_user.get("displayName") or "").strip()
+            or email.split("@")[0]
+        )
+
+        existing = conn.execute(
+            "SELECT * FROM users WHERE email = ?", (email,)
+        ).fetchone()
+        if existing is None:
+            cur = conn.execute(
+                """
+                INSERT INTO users (
+                    name, email, password_hash, auth_provider, email_verified,
+                    university, course, semester, default_daily_minutes, created_at
+                ) VALUES (?, ?, '!firebase!', 'firebase', ?, '', '', '', 180, ?)
+                """,
+                (display_name, email, 1 if email_verified else 0, utc_now_iso()),
+            )
+            user_id = int(cur.lastrowid)
+            conn.commit()
+            if body.load_sample:
+                load_sample_data_for_user(conn, user_id)
+        else:
+            user_id = int(existing["id"])
+            next_verified = 1 if (email_verified or bool(existing["email_verified"])) else 0
+            next_name = body.name.strip() or str(existing["name"])
+            conn.execute(
+                "UPDATE users SET name = ?, email_verified = ?, auth_provider = 'firebase' WHERE id = ?",
+                (next_name, next_verified, user_id),
+            )
+            conn.commit()
+
+        user_row = conn.execute(
+            "SELECT id, name, email, auth_provider, email_verified, university, course, semester, default_daily_minutes, created_at FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        token, _ = create_session(conn, user_id)
+        set_session_cookie(response, token)
+        return {"user": serialize_user_row(user_row)}
 
     @app.post("/api/auth/signout")
     def signout(request: Request, response: Response, conn: sqlite3.Connection = Depends(db_dep)):
@@ -903,11 +1207,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.patch("/api/auth/me")
     def patch_me(
         body: ProfilePatchBody,
+        response: Response,
+        today: str | None = Query(default=None),
         user: dict[str, Any] = Depends(user_dep),
         conn: sqlite3.Connection = Depends(db_dep),
     ):
         uid = int(user["id"])
+        active_today = _validate_iso_date(today) if today else local_today_iso()
         next_name = body.name.strip() if body.name is not None else user["name"]
+        if not next_name:
+            raise HTTPException(status_code=400, detail="Name cannot be empty.")
         next_uni = body.university.strip() if body.university is not None else user["university"]
         next_course = body.course.strip() if body.course is not None else user["course"]
         next_sem = body.semester.strip() if body.semester is not None else user["semester"]
@@ -916,15 +1225,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
             if body.default_daily_minutes is not None
             else user["default_daily_minutes"]
         )
-        conn.execute(
-            """
-            UPDATE users
-            SET name = ?, university = ?, course = ?, semester = ?, default_daily_minutes = ?
-            WHERE id = ?
-            """,
-            (next_name, next_uni, next_course, next_sem, next_daily, uid),
-        )
-        conn.commit()
+        with conn:
+            conn.execute(
+                """
+                UPDATE users
+                SET name = ?, university = ?, course = ?, semester = ?, default_daily_minutes = ?
+                WHERE id = ?
+                """,
+                (next_name, next_uni, next_course, next_sem, next_daily, uid),
+            )
+            if body.default_daily_minutes is not None:
+                scheduled_ids = _get_scheduled_subject_ids(conn, uid)
+                if scheduled_ids:
+                    updated_user = dict(user)
+                    updated_user["default_daily_minutes"] = next_daily
+                    _rebuild_future_allocations(conn, updated_user, active_today, list(scheduled_ids))
+        if settings.is_vercel:
+            token, _ = create_session(conn, uid)
+            set_session_cookie(response, token)
         row = conn.execute(
             "SELECT id, name, email, auth_provider, email_verified, university, course, semester, default_daily_minutes, created_at FROM users WHERE id = ?",
             (uid,),
@@ -944,10 +1262,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
     @app.post("/api/subjects", status_code=201)
     def create_subject(
         body: SubjectCreateBody,
+        today: str | None = Query(default=None),
         user: dict[str, Any] = Depends(user_dep),
         conn: sqlite3.Connection = Depends(db_dep),
     ):
-        _validate_iso_date(body.exam_date)
+        active_today = _validate_iso_date(today) if today else local_today_iso()
+        next_exam = _validate_exam_date_not_past(body.exam_date, active_today)
         uid = int(user["id"])
         cur = conn.execute(
             """
@@ -960,7 +1280,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 body.university.strip() or user["university"],
                 body.course.strip() or user["course"],
                 body.semester.strip() or user["semester"],
-                body.exam_date,
+                next_exam,
                 body.daily_study_limit,
                 utc_now_iso(),
             ),
@@ -973,30 +1293,46 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def update_subject(
         subject_id: int,
         body: SubjectPatchBody,
+        today: str | None = Query(default=None),
         user: dict[str, Any] = Depends(user_dep),
         conn: sqlite3.Connection = Depends(db_dep),
     ):
         uid = int(user["id"])
+        active_today = _validate_iso_date(today) if today else local_today_iso()
         existing = _get_subject_or_404(conn, uid, subject_id)
-        next_exam = _validate_iso_date(body.exam_date) if body.exam_date is not None else str(existing["exam_date"])
-        conn.execute(
-            """
-            UPDATE subjects
-            SET name = ?, university = ?, course = ?, semester = ?, exam_date = ?, daily_study_limit = ?
-            WHERE id = ? AND user_id = ?
-            """,
-            (
-                body.name.strip() if body.name is not None else str(existing["name"]),
-                body.university.strip() if body.university is not None else str(existing["university"]),
-                body.course.strip() if body.course is not None else str(existing["course"]),
-                body.semester.strip() if body.semester is not None else str(existing["semester"]),
-                next_exam,
-                body.daily_study_limit if body.daily_study_limit is not None else existing["daily_study_limit"],
-                subject_id,
-                uid,
-            ),
+        next_exam = (
+            _validate_exam_date_not_past(body.exam_date, active_today)
+            if body.exam_date is not None
+            else str(existing["exam_date"])
         )
-        conn.commit()
+        exam_changed = next_exam != str(existing["exam_date"])
+        with conn:
+            conn.execute(
+                """
+                UPDATE subjects
+                SET name = ?, university = ?, course = ?, semester = ?, exam_date = ?, daily_study_limit = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (
+                    body.name.strip() if body.name is not None else str(existing["name"]),
+                    body.university.strip() if body.university is not None else str(existing["university"]),
+                    body.course.strip() if body.course is not None else str(existing["course"]),
+                    body.semester.strip() if body.semester is not None else str(existing["semester"]),
+                    next_exam,
+                    body.daily_study_limit if body.daily_study_limit is not None else existing["daily_study_limit"],
+                    subject_id,
+                    uid,
+                ),
+            )
+            if exam_changed:
+                scheduled_sids = _get_scheduled_subject_ids(conn, uid)
+                if subject_id in scheduled_sids:
+                    _rebuild_future_allocations(
+                        conn,
+                        user,
+                        active_today,
+                        subject_ids=sorted(scheduled_sids),
+                    )
         return _serialize_subject(conn, _get_subject_or_404(conn, uid, subject_id))
 
     @app.delete("/api/subjects/{subject_id}")
@@ -1178,21 +1514,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     ):
         uid = int(user["id"])
 
-        def count_subject_items(subj: OnboardingSubjectDraft) -> int:
-            total = 0
-            for u in subj.units:
-                total += len(u.chapters) + len(u.topics)
-            return total
-
-        total_items = sum(count_subject_items(s) for s in body.subjects)
-        if total_items == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Cannot save an empty syllabus. Please include at least one subject with units and chapters or topics.",
-            )
-
         for subj in body.subjects:
-            _validate_iso_date(subj.exam_date)
+            subj.exam_date = _validate_iso_date(subj.exam_date, allow_empty=True)
 
         now = utc_now_iso()
         active_today = local_today_iso()
@@ -1680,7 +2003,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
     ):
         active_today = _validate_iso_date(today) if today else local_today_iso()
         from_date = _validate_iso_date(body.from_date) if body.from_date else active_today
-        return _build_plan_preview(conn, user, from_date, body.exclude_exam_day)
+        return _build_plan_preview(
+            conn,
+            user,
+            from_date,
+            body.exclude_exam_day,
+            subject_ids=body.subject_ids,
+            prioritized_chapter_ids=body.prioritized_chapter_ids,
+            exam_dates_override=body.exam_dates,
+        )
 
     @app.post("/api/plan/commit")
     def commit_plan(
@@ -1693,21 +2024,28 @@ def create_app(db_path: str | None = None) -> FastAPI:
         active_today = _validate_iso_date(today) if today else local_today_iso()
         from_date = _validate_iso_date(body.from_date) if body.from_date else active_today
         with conn:
-            preview = _build_plan_preview(conn, user, from_date, body.exclude_exam_day)
-            conn.execute(
-                "DELETE FROM allocations WHERE user_id = ? AND date >= ?",
-                (uid, from_date),
+            if body.exam_dates:
+                for sid, ex_val in body.exam_dates.items():
+                    cleaned_exam = _validate_exam_date_not_past(ex_val, active_today)
+                    conn.execute(
+                        "UPDATE subjects SET exam_date = ? WHERE id = ? AND user_id = ?",
+                        (cleaned_exam, int(sid), uid),
+                    )
+            preview = _rebuild_future_allocations(
+                conn,
+                user,
+                from_date,
+                body.subject_ids,
+                body.exclude_exam_day,
+                prioritized_chapter_ids=body.prioritized_chapter_ids,
             )
-            for a in preview["proposed_allocations"]:
-                conn.execute(
-                    "INSERT INTO allocations (user_id, chapter_id, date, minutes, completed) VALUES (?, ?, ?, ?, 0)",
-                    (uid, a["chapter_id"], a["date"], a["minutes"]),
-                )
         return {
             "committed": True,
             "from_date": from_date,
             "summary": preview["summary"],
             "backlog": preview["backlog"],
+            "shortage_minutes": preview.get("shortage_minutes", 0),
+            "revision_buffers": preview.get("revision_buffers", []),
             "warnings": preview["warnings"],
             "plan": _build_plan_response(conn, user, active_today),
         }
@@ -1792,13 +2130,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
     ):
         uid = int(user["id"])
         active_today = _validate_iso_date(today) if today else local_today_iso()
-        subjects = conn.execute(
+        scheduled_subject_ids = _get_scheduled_subject_ids(conn, uid)
+        all_subjects = conn.execute(
             "SELECT id, name, exam_date FROM subjects WHERE user_id = ? ORDER BY exam_date ASC, id ASC",
             (uid,),
         ).fetchall()
-        chapters = conn.execute(
+        subjects = [s for s in all_subjects if int(s["id"]) in scheduled_subject_ids]
+        all_chapters = conn.execute(
             "SELECT * FROM chapters WHERE user_id = ? ORDER BY id ASC", (uid,)
         ).fetchall()
+        chapters = [c for c in all_chapters if int(c["subject_id"]) in scheduled_subject_ids]
         logged_rows = conn.execute(
             "SELECT chapter_id, SUM(minutes) AS total FROM study_sessions WHERE user_id = ? GROUP BY chapter_id",
             (uid,),
@@ -1823,12 +2164,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
             total_rem += rem
             total_logged += logged
             total_done += done
+            subj_exam = str(s["exam_date"]).strip()
             subject_stats.append(
                 {
                     "subject_id": sid,
                     "subject_name": str(s["name"]),
-                    "exam_date": str(s["exam_date"]),
-                    "days_until_exam": diff_days_iso(active_today, str(s["exam_date"])),
+                    "exam_date": subj_exam,
+                    "days_until_exam": diff_days_iso(active_today, subj_exam) if subj_exam else -1,
                     "total_chapters": len(s_chs),
                     "completed_chapters": done,
                     "estimated_minutes": est,
@@ -2233,6 +2575,218 @@ def create_app(db_path: str | None = None) -> FastAPI:
             conn.execute("DELETE FROM subjects WHERE user_id = ?", (uid,))
             conn.execute("DELETE FROM availability WHERE user_id = ?", (uid,))
         return {"reset": True}
+
+    @app.post("/api/workspace/restore")
+    def restore_workspace(
+        body: WorkspaceRestoreBody,
+        user: dict[str, Any] = Depends(user_dep),
+        conn: sqlite3.Connection = Depends(db_dep),
+    ):
+        uid = int(user["id"])
+        existing_count = int(
+            conn.execute("SELECT COUNT(*) FROM subjects WHERE user_id = ?", (uid,)).fetchone()[0]
+        )
+        was_restored = False
+        if existing_count == 0 and body.subjects:
+            was_restored = True
+            now = utc_now_iso()
+        chapter_lookup: dict[tuple[str, str], int] = {}
+        if was_restored:
+            with conn:
+                conn.execute(
+                    "UPDATE users SET default_daily_minutes = ? WHERE id = ?",
+                    (body.default_daily_minutes, uid),
+                )
+                for ov in body.overrides:
+                    ov_date = str(ov.get("date", "")).strip()
+                    if ov_date and ov.get("minutes") is not None:
+                        conn.execute(
+                            """
+                            INSERT INTO availability (user_id, date, minutes)
+                            VALUES (?, ?, ?)
+                            ON CONFLICT(user_id, date) DO UPDATE SET minutes = excluded.minutes
+                            """,
+                            (uid, ov_date, int(ov["minutes"])),
+                        )
+                for subj in body.subjects:
+                    s_name = str(subj.get("name", "")).strip()
+                    if not s_name:
+                        continue
+                    exam_date = _validate_iso_date(str(subj.get("exam_date", "")), allow_empty=True)
+                    ms = subj.get("marking_scheme") or []
+                    ms_json = json.dumps(ms) if ms else None
+                    cur = conn.execute(
+                        """
+                        INSERT INTO subjects (
+                            user_id, name, subject_code, source_pages_json, university, course, semester,
+                            exam_date, daily_study_limit, syllabus_text, marking_scheme_json, marking_scheme_raw, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            uid,
+                            s_name,
+                            str(subj.get("subject_code", "")),
+                            json.dumps(subj.get("source_pages") or []),
+                            str(subj.get("university", "")),
+                            str(subj.get("course", "")),
+                            str(subj.get("semester", "")),
+                            exam_date,
+                            subj.get("daily_study_limit"),
+                            str(subj.get("syllabus_text", "")),
+                            ms_json,
+                            str(subj.get("marking_scheme_raw", "")),
+                            now,
+                        ),
+                    )
+                    sid = int(cur.lastrowid)
+                    unit_id_map: dict[int, int] = {}
+                    for u_idx, unit in enumerate(subj.get("units") or []):
+                        u_title = str(unit.get("title", "")).strip() or f"Unit {u_idx + 1}"
+                        u_cur = conn.execute(
+                            """
+                            INSERT INTO units (subject_id, user_id, unit_number, title, source_pages_json, order_index)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (sid, uid, str(unit.get("number", "")), u_title, json.dumps(unit.get("source_pages") or []), u_idx),
+                        )
+                        new_uid = int(u_cur.lastrowid)
+                        if unit.get("id") is not None:
+                            unit_id_map[int(unit["id"])] = new_uid
+                        for t_idx, t in enumerate(unit.get("topics") or []):
+                            t_title = str(t.get("title", "")).strip()
+                            if t_title:
+                                conn.execute(
+                                    """
+                                    INSERT INTO topics (subject_id, unit_id, chapter_id, user_id, title, source_pages_json, order_index)
+                                    VALUES (?, ?, NULL, ?, ?, ?, ?)
+                                    """,
+                                    (sid, new_uid, uid, t_title, json.dumps(t.get("source_pages") or []), t_idx),
+                                )
+                    for c_idx, ch in enumerate(subj.get("chapters") or []):
+                        c_title = str(ch.get("title", "")).strip()
+                        if not c_title:
+                            continue
+                        old_uid = ch.get("unit_id")
+                        mapped_uid = unit_id_map.get(int(old_uid)) if old_uid is not None else None
+                        est = max(5, int(ch.get("estimated_minutes") or 60))
+                        rem = max(0, int(ch.get("remaining_minutes") if ch.get("remaining_minutes") is not None else est))
+                        diff = min(3, max(1, int(ch.get("difficulty") or 2)))
+                        status_val = str(ch.get("status") or "todo")
+                        if status_val not in ("todo", "in_progress", "completed"):
+                            status_val = "todo"
+                        c_cur = conn.execute(
+                            """
+                            INSERT INTO chapters (
+                                subject_id, unit_id, user_id, title, syllabus_excerpt,
+                                estimated_minutes, remaining_minutes, difficulty, status,
+                                source_pages_json, order_index
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                sid,
+                                mapped_uid,
+                                uid,
+                                c_title,
+                                str(ch.get("syllabus_excerpt", "")),
+                                est,
+                                rem,
+                                diff,
+                                status_val,
+                                json.dumps(ch.get("source_pages") or []),
+                                c_idx,
+                            ),
+                        )
+                        cid = int(c_cur.lastrowid)
+                        chapter_lookup[(s_name, c_title)] = cid
+                        for t_idx, t in enumerate(ch.get("topics") or []):
+                            t_title = str(t.get("title", "")).strip()
+                            if t_title:
+                                conn.execute(
+                                    """
+                                    INSERT INTO topics (subject_id, unit_id, chapter_id, user_id, title, source_pages_json, order_index)
+                                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (sid, mapped_uid, cid, uid, t_title, json.dumps(t.get("source_pages") or []), t_idx),
+                                )
+                for sess in body.recent_sessions:
+                    cid = chapter_lookup.get((sess.subject_name, sess.chapter_title))
+                    if cid is not None:
+                        conn.execute(
+                            "INSERT INTO study_sessions (user_id, chapter_id, started_at, ended_at, minutes) VALUES (?, ?, ?, ?, ?)",
+                            (uid, cid, sess.started_at, sess.ended_at, sess.minutes),
+                        )
+                active_today = local_today_iso()
+                ch_rows = conn.execute(
+                    """
+                    SELECT c.id, c.subject_id, c.title, s.name AS subject_name, s.exam_date,
+                           c.remaining_minutes, c.difficulty, c.status
+                    FROM chapters c
+                    JOIN subjects s ON s.id = c.subject_id
+                    WHERE c.user_id = ?
+                    """,
+                    (uid,),
+                ).fetchall()
+                sched = generate_schedule(
+                    from_date=active_today,
+                    default_daily_minutes=body.default_daily_minutes,
+                    availability_by_date=_get_availability_map(conn, uid),
+                    chapters=[dict(r) for r in ch_rows],
+                )
+                conn.execute(
+                    "DELETE FROM allocations WHERE user_id = ? AND date >= ?",
+                    (uid, active_today),
+                )
+                for a in sched["allocations"]:
+                    conn.execute(
+                        "INSERT INTO allocations (user_id, chapter_id, date, minutes, completed) VALUES (?, ?, ?, ?, 0)",
+                        (uid, a["chapter_id"], a["date"], a["minutes"]),
+                    )
+
+        if body.profile:
+            p = body.profile
+            p_name = str(p.get("name") or "").strip()
+            p_uni = str(p.get("university") or "").strip()
+            p_course = str(p.get("course") or "").strip()
+            p_sem = str(p.get("semester") or "").strip()
+            p_limit = p.get("default_daily_minutes")
+            with conn:
+                if p_name and not str(user.get("name") or "").strip():
+                    conn.execute("UPDATE users SET name = ? WHERE id = ?", (p_name, uid))
+                if p_uni and not str(user.get("university") or "").strip():
+                    conn.execute("UPDATE users SET university = ? WHERE id = ?", (p_uni, uid))
+                if p_course and not str(user.get("course") or "").strip():
+                    conn.execute("UPDATE users SET course = ? WHERE id = ?", (p_course, uid))
+                if p_sem and not str(user.get("semester") or "").strip():
+                    conn.execute("UPDATE users SET semester = ? WHERE id = ?", (p_sem, uid))
+                if p_limit is not None:
+                    conn.execute(
+                        "UPDATE users SET default_daily_minutes = ? WHERE id = ?",
+                        (max(0, min(1440, int(p_limit))), uid),
+                    )
+            user_row = conn.execute(
+                "SELECT id, name, email, auth_provider, email_verified, university, course, semester, default_daily_minutes, created_at FROM users WHERE id = ?",
+                (uid,),
+            ).fetchone()
+            if user_row:
+                user = serialize_user_row(user_row)
+
+        subj_rows = conn.execute(
+            "SELECT * FROM subjects WHERE user_id = ? ORDER BY exam_date ASC, id ASC", (uid,)
+        ).fetchall()
+        restored_subjects = [_serialize_subject(conn, r) for r in subj_rows]
+        avail_map = _get_availability_map(conn, uid)
+        restored_avail = {
+            "default_daily_minutes": _get_effective_daily_limit(conn, user),
+            "overrides": [{"date": d, "minutes": m} for d, m in avail_map.items()],
+        }
+        restored_plan = _build_plan_response(conn, user, local_today_iso())
+        return {
+            "restored": was_restored,
+            "user": user,
+            "subjects": restored_subjects,
+            "availability": restored_avail,
+            "plan": restored_plan,
+        }
 
     # --- Serve Built React Frontend ---
 

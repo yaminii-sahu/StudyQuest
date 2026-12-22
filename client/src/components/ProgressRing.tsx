@@ -49,7 +49,7 @@ export function ProgressRing({
         </svg>
         <span className="subject-ring-pct">{clamped}%</span>
       </div>
-      <span className="subject-ring-label">{label}</span>
+      <span className="subject-ring-label" title={label}>{label}</span>
     </div>
   );
 }

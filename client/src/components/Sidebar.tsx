@@ -23,6 +23,8 @@ const NAV_ITEMS: Array<{
   { id: 'settings', label: 'Settings', icon: 'settings' },
 ];
 
+const MOBILE_PILL_ITEMS = NAV_ITEMS.filter((item) => item.id !== 'syllabus');
+
 export function Sidebar({
   activePage,
   onSelectPage,
@@ -139,6 +141,25 @@ export function Sidebar({
           </button>
         </div>
       </aside>
+
+      <nav className="mobile-bottom-pill" aria-label="Mobile navigation">
+        {MOBILE_PILL_ITEMS.map((item) => {
+          const isActive = activePage === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              className={`mobile-pill-item ${isActive ? 'active' : ''}`}
+              aria-label={item.label}
+              aria-current={isActive ? 'page' : undefined}
+              onClick={() => handleSelect(item.id)}
+            >
+              <Icon name={item.icon} size={18} />
+              {isActive && <span className="mobile-pill-label">{item.label}</span>}
+            </button>
+          );
+        })}
+      </nav>
     </>
   );
 }

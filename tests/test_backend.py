@@ -65,9 +65,26 @@ def test_auth_signup_signin_signout_and_protection(client: TestClient):
     bad = client.post("/api/auth/signin", json={"email": "aarav@example.edu", "password": "wrong"})
     assert bad.status_code == 401
 
-    # Valid sign in works
-    ok = client.post("/api/auth/signin", json={"email": "aarav@example.edu", "password": "StudyPass123!"})
+    # Valid sign in sends 6-digit OTP and does NOT log user in until verified
+    sent_otps: list[str] = []
+
+    def fake_send_otp(*, to_email: str, code: str, purpose: str) -> None:
+        sent_otps.append(code)
+
+    with patch("backend.main.send_otp_email", side_effect=fake_send_otp):
+        ok = client.post("/api/auth/signin", json={"email": "  AARAV@example.edu ", "password": "StudyPass123!"})
     assert ok.status_code == 200
+    assert ok.json()["otp_required"] is True
+    assert client.get("/api/auth/me").status_code == 401  # Not logged in yet!
+
+    # Verify OTP logs user in and marks email verified
+    verified = client.post(
+        "/api/auth/signin/verify-otp",
+        json={"email": "aarav@example.edu", "otp": sent_otps[-1]},
+    )
+    assert verified.status_code == 200
+    assert verified.json()["user"]["email_verified"] is True
+    assert client.get("/api/auth/me").status_code == 200
 
 
 def test_account_isolation_between_students(tmp_path: Path):
@@ -299,28 +316,44 @@ def test_personal_email_verification_and_forgot_reset_password(client: TestClien
     # Token cannot be reused
     assert client.post("/api/auth/verify-email", json={"token": verify_token}).status_code == 400
 
-    # Forgot password (returns generic message even for unknown email)
-    unknown = client.post("/api/auth/forgot-password", json={"email": "nobody@gmail.com"})
-    assert unknown.status_code == 200
-    assert unknown.json()["dev_preview_url"] == ""
+    # Forgot password (returns generic message even for unknown email when SMTP is configured)
+    sent_reset_otps: list[str] = []
 
-    fp = client.post("/api/auth/forgot-password", json={"email": "riya.student@gmail.com"})
-    assert fp.status_code == 200
-    reset_url = fp.json()["dev_preview_url"]
-    assert "reset_token=" in reset_url
-    reset_token = reset_url.split("reset_token=")[1]
+    def fake_send_otp(*, to_email: str, code: str, purpose: str) -> None:
+        sent_reset_otps.append(code)
 
-    # Reset password invalidates existing sessions
+    with patch("backend.main.send_otp_email", side_effect=fake_send_otp):
+        from backend.config import settings
+        with patch.object(settings, "smtp_host", "smtp.gmail.com"), \
+             patch.object(settings, "smtp_user", "test@gmail.com"), \
+             patch.object(settings, "smtp_password", "app-pass"):
+            unknown = client.post("/api/auth/forgot-password", json={"email": "nobody@gmail.com"})
+            assert unknown.status_code == 200
+            assert len(sent_reset_otps) == 0
+
+            fp = client.post("/api/auth/forgot-password", json={"email": "riya.student@gmail.com"})
+            assert fp.status_code == 200
+            assert fp.json()["otp_sent"] is True
+            assert len(sent_reset_otps) == 1
+
+    # Reset password via OTP invalidates existing sessions
     rp = client.post(
-        "/api/auth/reset-password",
-        json={"token": reset_token, "new_password": "NewPassword456!"},
+        "/api/auth/reset-password-otp",
+        json={
+            "email": "riya.student@gmail.com",
+            "otp": sent_reset_otps[0],
+            "new_password": "NewPassword456!",
+        },
     )
     assert rp.status_code == 200
     assert client.get("/api/auth/me").status_code == 401
 
-    # Old password fails; new password works
+    # Old password fails; new password triggers OTP
     assert client.post("/api/auth/signin", json={"email": "riya.student@gmail.com", "password": "OldPassword123!"}).status_code == 401
-    assert client.post("/api/auth/signin", json={"email": "riya.student@gmail.com", "password": "NewPassword456!"}).status_code == 200
+    with patch("backend.main.send_otp_email", side_effect=fake_send_otp):
+        s_ok = client.post("/api/auth/signin", json={"email": "riya.student@gmail.com", "password": "NewPassword456!"})
+    assert s_ok.status_code == 200
+    assert s_ok.json()["otp_required"] is True
 
 
 def test_google_oauth_unconfigured_reports_clear_status(client: TestClient):
@@ -351,16 +384,15 @@ def test_onboarding_pdf_upload_error_handling_and_isolation(tmp_path: Path):
     assert bad_pdf.status_code == 400
     assert "pdf" in bad_pdf.json()["detail"].lower()
 
-    # Empty syllabus cannot be saved
+    # Completely empty subjects list cannot be saved
     empty_save = alice.post(
         "/api/syllabus/onboarding/save",
         json={
             "default_daily_minutes": 120,
-            "subjects": [{"name": "Empty", "exam_date": "2027-01-15", "units": []}],
+            "subjects": [],
         },
     )
-    assert empty_save.status_code == 400
-    assert "empty" in empty_save.json()["detail"].lower()
+    assert empty_save.status_code == 422
 
     # Upload readable multi-subject syllabus file with AI parser mocked on backend
     syllabus_bytes = (
@@ -613,3 +645,499 @@ def test_pasted_text_and_image_upload_preview(client: TestClient):
         )
     assert img_resp.status_code == 200
     assert img_resp.json()["subjects"][0]["name"] == "Chemistry"
+
+
+def test_vercel_stateless_session_survives_across_instances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from backend.config import settings
+
+    monkeypatch.setattr(settings, "is_vercel", True)
+    monkeypatch.setattr(settings, "session_secret", "test-vercel-secret")
+
+    app1 = create_app(db_path=str(tmp_path / "instance1.db"))
+    c1 = TestClient(app1)
+    signup = c1.post(
+        "/api/auth/signup",
+        json={
+            "name": "Vercel Student",
+            "email": "vercel.student@example.com",
+            "password": "Password123!",
+        },
+    )
+    assert signup.status_code == 201
+    cookie_val = c1.cookies.get(settings.session_cookie_name)
+    assert cookie_val and cookie_val.startswith("v1.")
+
+    # Simulate a second serverless instance with a fresh /tmp SQLite DB
+    app2 = create_app(db_path=str(tmp_path / "instance2.db"))
+    c2 = TestClient(app2)
+    c2.cookies.set(settings.session_cookie_name, cookie_val)
+
+    me = c2.get("/api/auth/me")
+    assert me.status_code == 200
+    assert me.json()["user"]["email"] == "vercel.student@example.com"
+
+    subjects = c2.get("/api/subjects")
+    assert subjects.status_code == 200
+    assert subjects.json() == []
+
+
+def test_signin_otp_limits_expiry_resend_and_smtp_error(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+    from backend.db import connect
+
+    db_file = str(tmp_path / "otp_tests.db")
+    app = create_app(db_path=db_file)
+    c = TestClient(app)
+
+    r = _signup(c, "OTP Student", "otp.user@gmail.com")
+    assert r.status_code == 201
+    c.post("/api/auth/signout")
+
+    # 1. Missing SMTP configuration returns a clear 503 error (no fake/console-only OTP)
+    no_smtp = c.post("/api/auth/signin", json={"email": "otp.user@gmail.com", "password": "StudyPass123!"})
+    assert no_smtp.status_code == 503
+    assert "SMTP" in no_smtp.json()["detail"]
+
+    # 2. Valid sign-in sends OTP, enforces 60s resend cooldown, and 5 wrong attempts lock out
+    codes: list[str] = []
+
+    def fake_send(*, to_email: str, code: str, purpose: str) -> None:
+        codes.append(code)
+
+    with patch("backend.main.send_otp_email", side_effect=fake_send):
+        s1 = c.post("/api/auth/signin", json={"email": "otp.user@gmail.com", "password": "StudyPass123!"})
+        assert s1.status_code == 200
+        assert len(codes) == 1
+
+        # Resend within 60s is blocked with 429
+        resend_early = c.post("/api/auth/signin/resend-otp", json={"email": "otp.user@gmail.com", "password": "StudyPass123!"})
+        assert resend_early.status_code == 429
+
+    # 5 wrong OTP attempts lock out
+    wrong_code = "000000" if codes[0] != "000000" else "999999"
+    for i in range(4):
+        w = c.post("/api/auth/signin/verify-otp", json={"email": "otp.user@gmail.com", "otp": wrong_code})
+        assert w.status_code == 400
+    w5 = c.post("/api/auth/signin/verify-otp", json={"email": "otp.user@gmail.com", "otp": wrong_code})
+    assert w5.status_code == 429
+
+    # Even the real code is now rejected after 5 failed attempts
+    after_lock = c.post("/api/auth/signin/verify-otp", json={"email": "otp.user@gmail.com", "otp": codes[0]})
+    assert after_lock.status_code == 429
+
+    # 3. After 60s cooldown, resend succeeds; expired OTP is rejected
+    conn = connect(db_file)
+    old_ts = (datetime.now(timezone.utc) - timedelta(seconds=65)).replace(microsecond=0).isoformat()
+    conn.execute("UPDATE email_otps SET created_at = ?", (old_ts,))
+    conn.commit()
+
+    with patch("backend.main.send_otp_email", side_effect=fake_send):
+        resend_ok = c.post("/api/auth/signin/resend-otp", json={"email": "otp.user@gmail.com", "password": "StudyPass123!"})
+    assert resend_ok.status_code == 200
+    assert len(codes) == 2
+
+    # Force expiry on second OTP
+    expired_ts = (datetime.now(timezone.utc) - timedelta(minutes=1)).replace(microsecond=0).isoformat()
+    conn.execute("UPDATE email_otps SET expires_at = ? WHERE used_at IS NULL", (expired_ts,))
+    conn.commit()
+    exp_res = c.post("/api/auth/signin/verify-otp", json={"email": "otp.user@gmail.com", "otp": codes[1]})
+    assert exp_res.status_code == 400
+    assert "expired" in exp_res.json()["detail"].lower()
+
+    # 4. Fresh OTP works once and cannot be reused
+    conn.execute("UPDATE email_otps SET created_at = ?", (old_ts,))
+    conn.commit()
+    conn.close()
+    with patch("backend.main.send_otp_email", side_effect=fake_send):
+        resend_ok2 = c.post("/api/auth/signin/resend-otp", json={"email": "otp.user@gmail.com", "password": "StudyPass123!"})
+    assert resend_ok2.status_code == 200
+    assert len(codes) == 3
+
+    v_ok = c.post("/api/auth/signin/verify-otp", json={"email": "otp.user@gmail.com", "otp": codes[2]})
+    assert v_ok.status_code == 200
+    assert v_ok.json()["user"]["email_verified"] is True
+
+    # Single use: reusing the same OTP fails
+    c.post("/api/auth/signout")
+    reuse = c.post("/api/auth/signin/verify-otp", json={"email": "otp.user@gmail.com", "otp": codes[2]})
+    assert reuse.status_code == 400
+
+
+def test_firebase_auth_token_exchange(tmp_path: Path):
+    db_file = str(tmp_path / "firebase_auth.db")
+    app = create_app(db_path=db_file)
+    c = TestClient(app)
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "users": [
+                    {
+                        "localId": "fb_uid_123",
+                        "email": "fb.student@gmail.com",
+                        "emailVerified": True,
+                        "displayName": "Firebase Student",
+                    }
+                ]
+            }
+
+    with patch("backend.main.httpx.post", return_value=FakeResp()):
+        res = c.post(
+            "/api/auth/firebase",
+            json={"id_token": "x" * 30, "name": "Firebase Student", "load_sample": False},
+        )
+    assert res.status_code == 200
+    assert res.json()["user"]["email"] == "fb.student@gmail.com"
+    assert res.json()["user"]["email_verified"] is True
+    assert c.get("/api/auth/me").status_code == 200
+
+
+def test_onboarding_allows_no_exam_date_and_empty_units_then_update(client: TestClient):
+    _signup(client, "NoDate Student", "nodate@example.com")
+    save = client.post(
+        "/api/syllabus/onboarding/save",
+        json={
+            "subjects": [
+                {
+                    "name": "Operating Systems",
+                    "exam_date": "",
+                    "units": [],
+                }
+            ]
+        },
+    )
+    assert save.status_code == 201
+    subs = client.get("/api/subjects").json()
+    sub_id = subs[0]["id"]
+    assert subs[0]["exam_date"] == ""
+
+    prog = client.get("/api/progress")
+    assert prog.status_code == 200
+    # Unscheduled subject with no allocations stays in subjects list, not in progress
+    assert prog.json()["subjects"] == []
+
+    upd = client.patch(f"/api/subjects/{sub_id}", json={"exam_date": "2027-02-15"})
+    assert upd.status_code == 200
+    assert upd.json()["exam_date"] == "2027-02-15"
+
+
+def test_workspace_restore_across_instances(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from backend.config import settings
+
+    monkeypatch.setattr(settings, "is_vercel", True)
+    monkeypatch.setattr(settings, "session_secret", "test-restore-secret")
+
+    app1 = create_app(db_path=str(tmp_path / "inst_a.db"))
+    c1 = TestClient(app1)
+    signup = _signup(c1, "Restore Student", "restore@example.com", load_sample=False)
+    assert signup.status_code == 201
+    cookie_val = c1.cookies.get(settings.session_cookie_name)
+
+    save = c1.post(
+        "/api/syllabus/onboarding/save",
+        json={
+            "subjects": [
+                {
+                    "name": "Algorithms",
+                    "exam_date": "2027-03-01",
+                    "units": [
+                        {
+                            "number": "1",
+                            "title": "Divide & Conquer",
+                            "chapters": [{"title": "Merge Sort", "estimated_minutes": 60, "difficulty": 2}],
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+    assert save.status_code == 201
+    subs_from_a = c1.get("/api/subjects").json()
+    assert len(subs_from_a) == 1
+
+    # Fresh instance B (empty DB) restores from snapshot
+    app2 = create_app(db_path=str(tmp_path / "inst_b.db"))
+    c2 = TestClient(app2)
+    c2.cookies.set(settings.session_cookie_name, cookie_val)
+    assert c2.get("/api/subjects").json() == []
+
+    restored = c2.post(
+        "/api/workspace/restore",
+        json={"default_daily_minutes": 180, "overrides": [], "subjects": subs_from_a, "recent_sessions": []},
+    )
+    assert restored.status_code == 200
+    assert restored.json()["restored"] is True
+    subs_from_b = c2.get("/api/subjects").json()
+    assert len(subs_from_b) == 1
+    assert subs_from_b[0]["name"] == "Algorithms"
+    assert subs_from_b[0]["chapters"][0]["title"] == "Merge Sort"
+
+
+def test_unscheduled_subjects_excluded_from_progress_and_backlog(client: TestClient):
+    _signup(client, "Selective Planner", "selective@example.com")
+    # Create two subjects with chapters
+    s1 = client.post(
+        "/api/subjects",
+        json={"name": "Scheduled Math", "exam_date": "2027-04-01"},
+    ).json()
+    s2 = client.post(
+        "/api/subjects",
+        json={"name": "Unscheduled History", "exam_date": "2027-04-05"},
+    ).json()
+    c1 = client.post(
+        "/api/chapters",
+        json={"subject_id": s1["id"], "title": "Linear Algebra", "estimated_minutes": 60, "difficulty": 2},
+    ).json()
+    client.post(
+        "/api/chapters",
+        json={"subject_id": s2["id"], "title": "World War I", "estimated_minutes": 90, "difficulty": 2},
+    )
+
+    # Commit plan ONLY for s1
+    commit = client.post(
+        "/api/plan/commit",
+        json={"from_date": "2026-12-22", "subject_ids": [s1["id"]]},
+    )
+    assert commit.status_code == 200
+
+    # Both stay in /api/subjects
+    all_subs = client.get("/api/subjects").json()
+    assert len(all_subs) == 2
+
+    # Progress counts ONLY s1
+    prog = client.get("/api/progress?today=2026-12-22").json()
+    assert prog["total_subjects"] == 1
+    assert prog["total_chapters"] == 1
+    assert len(prog["subjects"]) == 1
+    assert prog["subjects"][0]["subject_id"] == s1["id"]
+    assert prog["subjects"][0]["subject_name"] == "Scheduled Math"
+
+    # Plan allocations contain ONLY s1
+    plan = client.get("/api/plan?today=2026-12-22").json()
+    assert all(a["subject_id"] == s1["id"] for a in plan["allocations"])
+    assert plan["backlog"] == []
+
+    # Complete c1 -> 100% progress (not 50%)
+    client.patch(f"/api/chapters/{c1['id']}", json={"status": "completed", "remaining_minutes": 0})
+    prog_after = client.get("/api/progress?today=2026-12-22").json()
+    assert prog_after["completed_chapters"] == 1
+    assert prog_after["completion_percent"] == 100
+
+
+def test_backlog_only_past_due_deduplicated_and_removed_on_complete(client: TestClient):
+    _signup(client, "Backlog Student", "backlog@example.com")
+    s = client.post(
+        "/api/subjects",
+        json={"name": "Physics", "exam_date": "2027-01-15"},
+    ).json()
+    ch_past = client.post(
+        "/api/chapters",
+        json={"subject_id": s["id"], "title": "Kinematics", "estimated_minutes": 120, "difficulty": 2},
+    ).json()
+    ch_future = client.post(
+        "/api/chapters",
+        json={"subject_id": s["id"], "title": "Optics", "estimated_minutes": 60, "difficulty": 2},
+    ).json()
+
+    # Plan starting 2026-12-20 with 60 min/day so Kinematics spans 2 past days (Dec 20, Dec 21)
+    client.patch("/api/auth/me", json={"default_daily_minutes": 60})
+    commit = client.post(
+        "/api/plan/commit",
+        json={"from_date": "2026-12-20", "subject_ids": [s["id"]]},
+    )
+    assert commit.status_code == 200
+
+    # Query on today=2026-12-22: Kinematics has 2 past incomplete allocations -> deduplicated to 1 backlog item!
+    # Optics (2026-12-22) is today/future -> NOT in backlog!
+    plan = client.get("/api/plan?today=2026-12-22").json()
+    assert len(plan["backlog"]) == 1
+    item = plan["backlog"][0]
+    assert item["chapter_id"] == ch_past["id"]
+    assert item["subject_name"] == "Physics"
+    assert item["original_date"] == "2026-12-20"
+    assert item["chapter_id"] != ch_future["id"]
+
+    # Completing the chapter removes it from backlog and updates progress
+    client.patch(f"/api/chapters/{ch_past['id']}", json={"status": "completed", "remaining_minutes": 0})
+    plan_after = client.get("/api/plan?today=2026-12-22").json()
+    assert plan_after["backlog"] == []
+    prog_after = client.get("/api/progress?today=2026-12-22").json()
+    assert prog_after["completed_chapters"] == 1
+
+
+def test_daily_study_limit_rebuilds_future_and_saves_profile(client: TestClient):
+    _signup(client, "Profile Student", "profile@example.com")
+    s = client.post(
+        "/api/subjects",
+        json={"name": "Chemistry", "exam_date": "2027-02-01"},
+    ).json()
+    c1 = client.post(
+        "/api/chapters",
+        json={"subject_id": s["id"], "title": "Thermodynamics", "estimated_minutes": 120, "difficulty": 2},
+    ).json()
+    c2 = client.post(
+        "/api/chapters",
+        json={"subject_id": s["id"], "title": "Kinetics", "estimated_minutes": 120, "difficulty": 2},
+    ).json()
+
+    # Commit initial plan with default 180 min/day starting 2026-12-22
+    client.post("/api/plan/commit", json={"from_date": "2026-12-22", "subject_ids": [s["id"]]})
+    initial_plan = client.get("/api/plan?today=2026-12-22").json()
+    # Mark first allocation completed
+    first_alloc = initial_plan["allocations"][0]
+    client.patch(f"/api/allocations/{first_alloc['id']}", json={"completed": True})
+
+    # Empty name rejected with 400
+    bad = client.patch("/api/auth/me", json={"name": "   "})
+    assert bad.status_code == 400
+
+    # Save profile + new daily limit (60 min/day)
+    upd = client.patch(
+        "/api/auth/me?today=2026-12-22",
+        json={
+            "name": "Profile Student Updated",
+            "university": "MIT",
+            "course": "B.Tech CSE",
+            "semester": "Sem 4",
+            "default_daily_minutes": 60,
+        },
+    )
+    assert upd.status_code == 200
+    u = upd.json()["user"]
+    assert u["university"] == "MIT"
+    assert u["course"] == "B.Tech CSE"
+    assert u["semester"] == "Sem 4"
+    assert u["default_daily_minutes"] == 60
+
+    # Reload /api/auth/me persists values
+    me = client.get("/api/auth/me").json()["user"]
+    assert me["university"] == "MIT"
+    assert me["default_daily_minutes"] == 60
+
+    # Plan rebuilt: completed allocation preserved, remaining incomplete allocations respect 60 min/day
+    rebuilt_plan = client.get("/api/plan?today=2026-12-22").json()
+    assert rebuilt_plan["default_daily_minutes"] == 60
+    completed_allocs = [a for a in rebuilt_plan["allocations"] if a["completed"]]
+    assert len(completed_allocs) == 1
+    future_incomplete_by_day: dict[str, int] = {}
+    for a in rebuilt_plan["allocations"]:
+        if not a["completed"] and a["date"] >= "2026-12-22":
+            future_incomplete_by_day[a["date"]] = future_incomplete_by_day.get(a["date"], 0) + a["minutes"]
+    assert future_incomplete_by_day
+    assert all(mins <= 60 for mins in future_incomplete_by_day.values())
+    assert c1["id"] != c2["id"]
+
+
+def test_exam_date_planning_far_near_multiple_and_none(client: TestClient):
+    _signup(client, "Exam Planner", "examplan@example.com")
+
+    # 1. Reject past exam date
+    past_res = client.post(
+        "/api/subjects?today=2026-12-22",
+        json={"name": "Past Subject", "exam_date": "2026-12-21"},
+    )
+    assert past_res.status_code == 400
+
+    # 2. Far exam (20 days out: 2027-01-11) -> reserves 3 revision days (Jan 8, 9, 10)
+    s_far = client.post(
+        "/api/subjects?today=2026-12-22",
+        json={"name": "Far Exam Math", "exam_date": "2027-01-11"},
+    ).json()
+    c_far = client.post(
+        "/api/chapters",
+        json={"subject_id": s_far["id"], "title": "Calculus", "estimated_minutes": 120, "difficulty": 2},
+    ).json()
+
+    prev_far = client.post(
+        "/api/plan/preview?today=2026-12-22",
+        json={"from_date": "2026-12-22", "subject_ids": [s_far["id"]]},
+    ).json()
+    assert prev_far["shortage_minutes"] == 0
+    assert prev_far["revision_buffers"][0]["revision_days"] == 3
+    assert all(a["date"] <= "2027-01-07" for a in prev_far["proposed_allocations"])
+
+    # 3. Near exam with not enough time -> shortage reported, raising limit or prioritizing resolves/reorders
+    s_near = client.post(
+        "/api/subjects?today=2026-12-22",
+        json={"name": "Near Exam OS", "exam_date": "2026-12-24"},
+    ).json()
+    c_near_1 = client.post(
+        "/api/chapters",
+        json={"subject_id": s_near["id"], "title": "Deadlocks", "estimated_minutes": 180, "difficulty": 1},
+    ).json()
+    c_near_2 = client.post(
+        "/api/chapters",
+        json={"subject_id": s_near["id"], "title": "Paging", "estimated_minutes": 180, "difficulty": 1},
+    ).json()
+    # 2 days (Dec 22, Dec 23) * 180 min/day = 360 min total, but if daily limit is 120 min/day -> 240 min capacity, 120 min short!
+    client.patch("/api/auth/me?today=2026-12-22", json={"default_daily_minutes": 120})
+    prev_short = client.post(
+        "/api/plan/preview?today=2026-12-22",
+        json={"from_date": "2026-12-22", "subject_ids": [s_near["id"]]},
+    ).json()
+    assert prev_short["shortage_minutes"] == 120
+    assert len(prev_short["backlog"]) > 0
+
+    # Prioritizing c_near_2 schedules c_near_2 first
+    prev_prio = client.post(
+        "/api/plan/preview?today=2026-12-22",
+        json={
+            "from_date": "2026-12-22",
+            "subject_ids": [s_near["id"]],
+            "prioritized_chapter_ids": [c_near_2["id"]],
+        },
+    ).json()
+    assert prev_prio["proposed_allocations"][0]["chapter_id"] == c_near_2["id"]
+
+    # Raising daily limit to 180 resolves the shortage
+    client.patch("/api/auth/me?today=2026-12-22", json={"default_daily_minutes": 180})
+    prev_fit = client.post(
+        "/api/plan/preview?today=2026-12-22",
+        json={"from_date": "2026-12-22", "subject_ids": [s_near["id"]]},
+    ).json()
+    assert prev_fit["shortage_minutes"] == 0
+
+    # 4. Multiple exams + no exam date + auto-replan on exam_date change
+    s_none = client.post(
+        "/api/subjects?today=2026-12-22",
+        json={"name": "No Exam Elective", "exam_date": ""},
+    ).json()
+    c_none = client.post(
+        "/api/chapters",
+        json={"subject_id": s_none["id"], "title": "Ethics", "estimated_minutes": 90, "difficulty": 2},
+    ).json()
+
+    # Commit all three subjects
+    commit = client.post(
+        "/api/plan/commit?today=2026-12-22",
+        json={"from_date": "2026-12-22", "subject_ids": [s_far["id"], s_near["id"], s_none["id"]]},
+    ).json()
+    allocs = commit["plan"]["allocations"]
+    # Near exam (2026-12-24) is scheduled before Far exam (2027-01-11), which is before No Exam
+    assert allocs[0]["subject_id"] == s_near["id"]
+    assert all(a["date"] < "2026-12-24" for a in allocs if a["subject_id"] == s_near["id"])
+    assert any(a["chapter_id"] == c_none["id"] for a in allocs)
+
+    # Progress reports nearest upcoming exam (2 days until 2026-12-24)
+    prog = client.get("/api/progress?today=2026-12-22").json()
+    exam_days = [s["days_until_exam"] for s in prog["subjects"] if s["days_until_exam"] >= 0]
+    assert min(exam_days) == 2
+    assert any(s["subject_id"] == s_none["id"] and s["days_until_exam"] == -1 for s in prog["subjects"])
+
+    # Mark first allocation completed, then change Far Exam date -> auto-replans while keeping completed
+    first_id = allocs[0]["id"]
+    client.patch(f"/api/allocations/{first_id}", json={"completed": True})
+    upd_sub = client.patch(
+        f"/api/subjects/{s_far['id']}?today=2026-12-22",
+        json={"exam_date": "2026-12-30"},
+    )
+    assert upd_sub.status_code == 200
+    assert upd_sub.json()["exam_date"] == "2026-12-30"
+    plan_after = client.get("/api/plan?today=2026-12-22").json()
+    assert any(a["id"] == first_id and a["completed"] for a in plan_after["allocations"])
+    assert all(a["date"] < "2026-12-30" for a in plan_after["allocations"] if a["subject_id"] == s_far["id"])
+    assert c_far["id"] != c_near_1["id"]

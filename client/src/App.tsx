@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
+import { signOut } from 'firebase/auth';
+import { auth } from './firebase.ts';
 import {
   api,
+  localTodayIso,
   type PlanPreviewResponse,
   type PlanResponse,
   type ProgressResponse,
@@ -49,17 +52,110 @@ export function App() {
 
   const [replanPreview, setReplanPreview] = useState<PlanPreviewResponse | null>(null);
   const [committingReplan, setCommittingReplan] = useState(false);
+  const [generatePlanOpen, setGeneratePlanOpen] = useState(false);
+  const [generatePlanFromDate, setGeneratePlanFromDate] = useState<string | undefined>(undefined);
+  const [selectedSubjectIds, setSelectedSubjectIds] = useState<number[]>([]);
+  const [planExamDates, setPlanExamDates] = useState<Record<number, string>>({});
+  const [planPrioritizedIds, setPlanPrioritizedIds] = useState<number[]>([]);
+  const [confirmReplacePlan, setConfirmReplacePlan] = useState(false);
 
   const refreshWorkspace = useCallback(async (showLoader = false) => {
     if (showLoader) setLoading(true);
     setError(null);
+    const snapKey = user ? `studyquest_ws_v1_${user.email.toLowerCase()}` : null;
     try {
-      const [subs, avail, pl, prog] = await Promise.all([
+      let [subs, avail, pl, prog] = await Promise.all([
         api.getSubjects(),
         api.getAvailability(),
         api.getPlan(),
         api.getProgress(),
       ]);
+
+      if (subs.length === 0 && snapKey) {
+        try {
+          const rawSnap = localStorage.getItem(snapKey);
+          if (rawSnap) {
+            const snap = JSON.parse(rawSnap) as {
+              default_daily_minutes?: number;
+              overrides?: Array<{ date: string; minutes: number }>;
+              subjects?: Subject[];
+              profile?: {
+                name?: string;
+                university?: string;
+                course?: string;
+                semester?: string;
+                default_daily_minutes?: number;
+              };
+              recent_sessions?: Array<{
+                chapter_title: string;
+                subject_name: string;
+                started_at: string;
+                ended_at: string;
+                minutes: number;
+              }>;
+            };
+            if (Array.isArray(snap.subjects) && snap.subjects.length > 0) {
+              const restored = await api.restoreWorkspace({
+                default_daily_minutes: snap.default_daily_minutes ?? 180,
+                overrides: snap.overrides ?? [],
+                subjects: snap.subjects,
+                recent_sessions: snap.recent_sessions ?? [],
+                profile: snap.profile,
+              });
+              if (restored.subjects && restored.subjects.length > 0) {
+                subs = restored.subjects;
+                avail = restored.availability;
+                pl = restored.plan;
+                if (
+                  restored.user &&
+                  (restored.user.university !== user?.university ||
+                    restored.user.course !== user?.course ||
+                    restored.user.semester !== user?.semester ||
+                    restored.user.default_daily_minutes !== user?.default_daily_minutes)
+                ) {
+                  setUser(restored.user);
+                }
+              } else {
+                subs = snap.subjects;
+              }
+            }
+          }
+        } catch {
+          // ignore snapshot restore errors
+        }
+      }
+
+      if (snapKey && (subs.length > 0 || user)) {
+        try {
+          localStorage.setItem(
+            snapKey,
+            JSON.stringify({
+              default_daily_minutes: avail.default_daily_minutes,
+              overrides: avail.overrides,
+              subjects: subs,
+              profile: user
+                ? {
+                    name: user.name,
+                    university: user.university,
+                    course: user.course,
+                    semester: user.semester,
+                    default_daily_minutes: avail.default_daily_minutes,
+                  }
+                : undefined,
+              recent_sessions: prog.recent_sessions.map((rs) => ({
+                chapter_title: rs.chapter_title,
+                subject_name: rs.subject_name,
+                started_at: rs.started_at,
+                ended_at: rs.ended_at,
+                minutes: rs.minutes,
+              })),
+            }),
+          );
+        } catch {
+          // ignore quota errors
+        }
+      }
+
       setSubjects(subs);
       setAvailability(avail);
       setPlan(pl);
@@ -74,7 +170,7 @@ export function App() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [user]);
 
   useEffect(() => {
     let cancelled = false;
@@ -133,9 +229,70 @@ export function App() {
     }
   }
 
+  function initPlanModalState(fromDate?: string) {
+    setGeneratePlanFromDate(fromDate);
+    setSelectedSubjectIds(subjects.map((s) => s.id));
+    const initialDates: Record<number, string> = {};
+    for (const s of subjects) {
+      initialDates[s.id] = s.exam_date || '';
+    }
+    setPlanExamDates(initialDates);
+    setPlanPrioritizedIds([]);
+    setConfirmReplacePlan(false);
+    setGeneratePlanOpen(true);
+  }
+
   async function handleOpenReplan(fromDate?: string) {
-    const res = await runAction(() => api.previewPlan(fromDate), false);
-    if (res) setReplanPreview(res);
+    initPlanModalState(fromDate);
+  }
+
+  async function handleGeneratePlan(fromDate?: string) {
+    initPlanModalState(fromDate);
+  }
+
+  async function handleCreatePlanClick() {
+    if (selectedSubjectIds.length === 0) return;
+    if (plan && plan.allocations.length > 0 && !confirmReplacePlan) {
+      setConfirmReplacePlan(true);
+      return;
+    }
+    setError(null);
+    const today = localTodayIso();
+    for (const sid of selectedSubjectIds) {
+      const d = (planExamDates[sid] || '').trim();
+      if (d && d < today) {
+        setError('Exam date cannot be in the past.');
+        return;
+      }
+    }
+    const preview = await runAction(
+      () =>
+        api.previewPlan(generatePlanFromDate, selectedSubjectIds, {
+          exam_dates: planExamDates,
+          prioritized_chapter_ids: planPrioritizedIds,
+        }),
+      false,
+    );
+    if (!preview) return;
+    if ((preview.shortage_minutes ?? 0) > 0) {
+      setGeneratePlanOpen(false);
+      setConfirmReplacePlan(false);
+      setReplanPreview(preview);
+      return;
+    }
+    const res = await runAction(
+      () =>
+        api.commitPlan(generatePlanFromDate, selectedSubjectIds, {
+          exam_dates: planExamDates,
+          prioritized_chapter_ids: planPrioritizedIds,
+        }),
+      true,
+    );
+    setGeneratePlanOpen(false);
+    setConfirmReplacePlan(false);
+    if (res && res.plan.allocations.length === 0) {
+      setError('Selected subjects have no remaining incomplete chapters to schedule.');
+    }
   }
 
   async function handleCommitReplan() {
@@ -143,7 +300,14 @@ export function App() {
     setCommittingReplan(true);
     setError(null);
     try {
-      await api.commitPlan(replanPreview.from_date);
+      await api.commitPlan(
+        replanPreview.from_date,
+        selectedSubjectIds.length > 0 ? selectedSubjectIds : undefined,
+        {
+          exam_dates: planExamDates,
+          prioritized_chapter_ids: planPrioritizedIds,
+        },
+      );
       setReplanPreview(null);
       await refreshWorkspace(false);
     } catch (err) {
@@ -154,6 +318,7 @@ export function App() {
   }
 
   async function handleSignOut() {
+    await signOut(auth).catch(() => undefined);
     await api.signout().catch(() => undefined);
     setUser(null);
     setSubjects([]);
@@ -291,6 +456,7 @@ export function App() {
                 onOpenSyllabusSetup={() => setShowSyllabusSetup(true)}
                 onOpenChapter={handleOpenChapter}
                 onOpenReplan={(d) => void handleOpenReplan(d)}
+                onGeneratePlan={(d) => void handleGeneratePlan(d)}
                 onToggleChapterComplete={async (chapterId, completed) => {
                   await runAction(() =>
                     api.updateChapter(chapterId, { status: completed ? 'completed' : 'todo' }),
@@ -309,6 +475,11 @@ export function App() {
                 onPreviewReplan={(d) => void handleOpenReplan(d)}
                 onToggleAllocation={async (id, completed) => {
                   await runAction(() => api.toggleAllocation(id, completed));
+                }}
+                onCompleteBacklogChapter={async (chapterId) => {
+                  await runAction(() =>
+                    api.updateChapter(chapterId, { status: 'completed', remaining_minutes: 0 }),
+                  );
                 }}
                 onOpenChapter={handleOpenChapter}
                 onOpenSyllabus={() => setActivePage('syllabus')}
@@ -352,11 +523,33 @@ export function App() {
                 user={user}
                 availability={availability}
                 onUpdateProfile={async (input) => {
-                  const res = await runAction(() => api.updateProfile(input));
-                  if (res) setUser(res.user);
+                  setBusy(true);
+                  setError(null);
+                  try {
+                    const res = await api.updateProfile(input);
+                    setUser(res.user);
+                    await refreshWorkspace(false);
+                  } catch (err) {
+                    const msg = err instanceof Error ? err.message : 'Failed to save profile.';
+                    setError(msg);
+                    throw err;
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
                 onUpsertOverride={async (date, minutes) => {
-                  await runAction(() => api.updateAvailability({ date, minutes }));
+                  setBusy(true);
+                  setError(null);
+                  try {
+                    await api.updateAvailability({ date, minutes });
+                    await refreshWorkspace(false);
+                  } catch (err) {
+                    const msg = err instanceof Error ? err.message : 'Failed to update override.';
+                    setError(msg);
+                    throw err;
+                  } finally {
+                    setBusy(false);
+                  }
                 }}
                 onLoadSampleData={async () => {
                   await runAction(() => api.loadSampleData());
@@ -374,9 +567,269 @@ export function App() {
       <ReplanModal
         preview={replanPreview}
         committing={committingReplan}
+        dailyLimitMinutes={availability.default_daily_minutes}
+        prioritizedChapterIds={planPrioritizedIds}
+        onApplyDailyLimit={async (newMinutes) => {
+          setCommittingReplan(true);
+          try {
+            const profRes = await api.updateProfile({ default_daily_minutes: newMinutes });
+            setUser(profRes.user);
+            setAvailability((prev) => ({ ...prev, default_daily_minutes: newMinutes }));
+            if (replanPreview) {
+              const next = await api.previewPlan(
+                replanPreview.from_date,
+                selectedSubjectIds.length > 0 ? selectedSubjectIds : undefined,
+                { exam_dates: planExamDates, prioritized_chapter_ids: planPrioritizedIds },
+              );
+              setReplanPreview(next);
+            }
+          } finally {
+            setCommittingReplan(false);
+          }
+        }}
+        onTogglePrioritize={async (chapterId) => {
+          const nextPrio = planPrioritizedIds.includes(chapterId)
+            ? planPrioritizedIds.filter((id) => id !== chapterId)
+            : [...planPrioritizedIds, chapterId];
+          setPlanPrioritizedIds(nextPrio);
+          if (replanPreview) {
+            setCommittingReplan(true);
+            try {
+              const next = await api.previewPlan(
+                replanPreview.from_date,
+                selectedSubjectIds.length > 0 ? selectedSubjectIds : undefined,
+                { exam_dates: planExamDates, prioritized_chapter_ids: nextPrio },
+              );
+              setReplanPreview(next);
+            } finally {
+              setCommittingReplan(false);
+            }
+          }
+        }}
         onConfirm={() => void handleCommitReplan()}
         onCancel={() => setReplanPreview(null)}
       />
+
+      {generatePlanOpen && (
+        <div
+          className="modal-backdrop plan-sheet-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="generate-plan-subjects-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !busy) {
+              setGeneratePlanOpen(false);
+              setConfirmReplacePlan(false);
+            }
+          }}
+        >
+          <div className="modal-panel narrow plan-sheet-panel">
+            <div className="modal-header">
+              <h2 id="generate-plan-subjects-title">What do you want to plan?</h2>
+              <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--text-muted)' }}>
+                {confirmReplacePlan
+                  ? 'Confirm replacing your existing schedule.'
+                  : 'Choose one or more subjects to include in your study plan.'}
+              </p>
+            </div>
+            <div className="modal-body">
+              {subjects.length === 0 ? (
+                <div style={{ textAlign: 'center', padding: '16px 8px' }}>
+                  <p style={{ margin: '0 0 12px', fontSize: 14, color: 'var(--text-secondary)' }}>
+                    You haven&apos;t added any subjects yet. Add a subject to build your study plan.
+                  </p>
+                </div>
+              ) : confirmReplacePlan ? (
+                <div className="banner banner-warning" style={{ margin: 0 }}>
+                  <div>
+                    <strong>Replace existing plan?</strong>
+                    <div style={{ marginTop: 4, fontSize: 13 }}>
+                      This will update your upcoming schedule for the {selectedSubjectIds.length} selected subject{selectedSubjectIds.length === 1 ? '' : 's'}. Completed tasks and study progress will be kept.
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '8px 12px',
+                      marginBottom: 10,
+                      borderRadius: 10,
+                      background: 'var(--cream)',
+                      border: '1px solid var(--border)',
+                      cursor: 'pointer',
+                      fontSize: 13,
+                      fontWeight: 700,
+                      color: 'var(--forest)',
+                    }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                      <input
+                        type="checkbox"
+                        checked={subjects.length > 0 && selectedSubjectIds.length === subjects.length}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setSelectedSubjectIds(subjects.map((s) => s.id));
+                          } else {
+                            setSelectedSubjectIds([]);
+                          }
+                        }}
+                      />
+                      Select all
+                    </span>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-muted)' }}>
+                      {selectedSubjectIds.length} of {subjects.length}
+                    </span>
+                  </label>
+                  <div className="stack" style={{ gap: 8 }}>
+                    {subjects.map((sub) => {
+                      const checked = selectedSubjectIds.includes(sub.id);
+                      const incompleteCount = sub.chapters.filter((c) => c.status !== 'completed').length;
+                      return (
+                        <label
+                          key={sub.id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 10,
+                            padding: '10px 12px',
+                            borderRadius: 10,
+                            border: `1px solid ${checked ? 'var(--green)' : 'var(--border)'}`,
+                            background: checked ? 'var(--sage-soft)' : 'var(--card)',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setSelectedSubjectIds((prev) => [...prev, sub.id]);
+                              } else {
+                                setSelectedSubjectIds((prev) => prev.filter((id) => id !== sub.id));
+                              }
+                            }}
+                          />
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontWeight: 700, fontSize: 13.5, color: 'var(--text)' }}>{sub.name}</div>
+                            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                              {incompleteCount} incomplete topic{incompleteCount === 1 ? '' : 's'}
+                            </div>
+                            <div
+                              style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, flexWrap: 'wrap' }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <label
+                                htmlFor={`plan-exam-date-${sub.id}`}
+                                style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}
+                              >
+                                Exam date (optional):
+                              </label>
+                              <input
+                                id={`plan-exam-date-${sub.id}`}
+                                type="date"
+                                min={localTodayIso()}
+                                value={planExamDates[sub.id] ?? ''}
+                                onChange={(e) =>
+                                  setPlanExamDates((prev) => ({ ...prev, [sub.id]: e.target.value }))
+                                }
+                                style={{
+                                  padding: '3px 8px',
+                                  borderRadius: 6,
+                                  border: '1px solid var(--border)',
+                                  fontSize: 12,
+                                  background: 'var(--card)',
+                                  color: 'var(--text)',
+                                }}
+                              />
+                              {planExamDates[sub.id] && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  style={{ padding: '2px 8px', fontSize: 11 }}
+                                  onClick={() =>
+                                    setPlanExamDates((prev) => ({ ...prev, [sub.id]: '' }))
+                                  }
+                                >
+                                  Clear
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+            <div className="modal-footer">
+              {subjects.length === 0 ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setGeneratePlanOpen(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      setGeneratePlanOpen(false);
+                      setActivePage('syllabus');
+                    }}
+                  >
+                    Add Subject
+                  </button>
+                </>
+              ) : confirmReplacePlan ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={busy}
+                    onClick={() => setConfirmReplacePlan(false)}
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={busy}
+                    onClick={() => void handleCreatePlanClick()}
+                  >
+                    {busy ? 'Creating…' : 'Confirm & Create Plan'}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={busy}
+                    onClick={() => setGeneratePlanOpen(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={busy || selectedSubjectIds.length === 0}
+                    onClick={() => void handleCreatePlanClick()}
+                  >
+                    {busy ? 'Creating…' : 'Create Plan'}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -229,18 +229,6 @@ export function SetupSyllabusPage({
         setFormError('Every subject must have a name.');
         return;
       }
-      if (!sub.exam_date) {
-        setFormError(`Please choose an exam date for "${sub.name}".`);
-        return;
-      }
-      const itemCount = sub.units.reduce(
-        (sum, u) => sum + u.chapters.length + (u.topics?.length ?? 0),
-        0,
-      );
-      if (itemCount === 0) {
-        setFormError(`"${sub.name}" has no chapters or topics. Add at least one before saving.`);
-        return;
-      }
     }
 
     setSaving(true);
@@ -259,7 +247,24 @@ export function SetupSyllabusPage({
           daily_study_limit: Number(dailyLimit) || 180,
           raw_text: s.raw_text,
           marking_scheme: s.marking_scheme.filter((m) => m.question_type.trim() && m.marks_per_question > 0),
-          units: s.units,
+          units: s.units
+            .filter((u) => u.title.trim().length > 0)
+            .map((u) => ({
+              ...u,
+              title: u.title.trim().slice(0, 400),
+              chapters: u.chapters
+                .filter((c) => c.title.trim().length > 0)
+                .map((c) => ({
+                  ...c,
+                  title: c.title.trim().slice(0, 400),
+                  topics: (c.topics ?? [])
+                    .filter((t) => t.title.trim().length > 0)
+                    .map((t) => ({ ...t, title: t.title.trim().slice(0, 500) })),
+                })),
+              topics: (u.topics ?? [])
+                .filter((t) => t.title.trim().length > 0)
+                .map((t) => ({ ...t, title: t.title.trim().slice(0, 500) })),
+            })),
         })),
       });
       await onComplete(res.user);
@@ -568,6 +573,12 @@ export function SetupSyllabusPage({
           </div>
         )}
 
+        {formError && (
+          <div className="banner banner-danger" role="alert" style={{ marginBottom: 14 }}>
+            {formError}
+          </div>
+        )}
+
         {/* Bottom Actions */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           <div className="header-actions">
@@ -585,7 +596,7 @@ export function SetupSyllabusPage({
             type="button"
             className="btn btn-primary"
             style={{ padding: '12px 24px', fontSize: 14 }}
-            disabled={saving || parsedSubjects.length === 0}
+            disabled={saving}
             onClick={() => void handleConfirmSave()}
           >
             <SparkleStar size={14} color="#F4BC62" />

@@ -1,53 +1,79 @@
 import { useEffect, useState } from 'react';
 import { Icon } from './Illustrations.tsx';
 
-export type TimerMode = 'pomodoro' | 'short_break' | 'long_break';
+export type TimerMode = 'focus' | 'short_break' | 'long_break' | 'custom';
 
-const MODE_SECONDS: Record<TimerMode, { label: string; seconds: number; sub: string }> = {
-  pomodoro: { label: 'Pomodoro', seconds: 25 * 60, sub: 'Focus Time' },
-  short_break: { label: 'Short Break', seconds: 5 * 60, sub: 'Rest Break' },
-  long_break: { label: 'Long Break', seconds: 15 * 60, sub: 'Deep Rest' },
+const MODE_SECONDS: Record<Exclude<TimerMode, 'custom'>, { label: string; seconds: number; sub: string }> = {
+  focus: { label: 'Focus (25m)', seconds: 25 * 60, sub: 'Focus Time' },
+  short_break: { label: 'Short Break (5m)', seconds: 5 * 60, sub: 'Rest Break' },
+  long_break: { label: 'Long Break (15m)', seconds: 15 * 60, sub: 'Deep Rest' },
 };
 
-const STORAGE_KEY = 'studyquest_pomodoro_v3';
+const STORAGE_KEY = 'studyquest_focus_timer_v4';
+const DEFAULT_CUSTOM_MINUTES = 45;
 
-interface PomodoroPersisted {
+interface TimerPersisted {
   mode: TimerMode;
+  customMinutes: number;
   remainingSeconds: number;
   running: boolean;
   lastTickMs: number;
+  targetEndMs: number | null;
   chapterId: number | null;
   chapterTitle: string | null;
   startedAtIso: string | null;
 }
 
-function readStored(): PomodoroPersisted {
+function getModeTotalSeconds(mode: TimerMode, customMinutes: number): number {
+  if (mode === 'custom') {
+    const clamped = Math.min(180, Math.max(1, Math.round(customMinutes || DEFAULT_CUSTOM_MINUTES)));
+    return clamped * 60;
+  }
+  return MODE_SECONDS[mode].seconds;
+}
+
+function getModeSublabel(mode: TimerMode): string {
+  return mode === 'custom' ? 'Custom Timer' : MODE_SECONDS[mode].sub;
+}
+
+function isValidMode(mode: unknown): mode is TimerMode {
+  return mode === 'focus' || mode === 'short_break' || mode === 'long_break' || mode === 'custom';
+}
+
+function readStored(): TimerPersisted {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as PomodoroPersisted;
-      if (parsed && MODE_SECONDS[parsed.mode]) {
+      const parsed = JSON.parse(raw) as TimerPersisted;
+      if (parsed && isValidMode(parsed.mode)) {
+        const customMinutes = Math.min(180, Math.max(1, Number(parsed.customMinutes) || DEFAULT_CUSTOM_MINUTES));
         if (parsed.running) {
-          const elapsed = Math.floor((Date.now() - parsed.lastTickMs) / 1000);
-          const nextRemaining = Math.max(0, parsed.remainingSeconds - elapsed);
+          const now = Date.now();
+          const nextRemaining = parsed.targetEndMs
+            ? Math.max(0, Math.ceil((parsed.targetEndMs - now) / 1000))
+            : Math.max(0, parsed.remainingSeconds - Math.floor((now - parsed.lastTickMs) / 1000));
           return {
             ...parsed,
+            customMinutes,
             remainingSeconds: nextRemaining,
             running: nextRemaining > 0,
-            lastTickMs: Date.now(),
+            lastTickMs: now,
+            targetEndMs: nextRemaining > 0 ? (parsed.targetEndMs ?? now + nextRemaining * 1000) : null,
           };
         }
-        return parsed;
+        return { ...parsed, customMinutes, targetEndMs: null };
       }
     }
   } catch {
     // ignore storage failures
   }
   return {
-    mode: 'pomodoro',
-    remainingSeconds: MODE_SECONDS.pomodoro.seconds,
+    mode: 'focus',
+    customMinutes: DEFAULT_CUSTOM_MINUTES,
+    remainingSeconds: MODE_SECONDS.focus.seconds,
     running: false,
     lastTickMs: Date.now(),
+    targetEndMs: null,
     chapterId: null,
     chapterTitle: null,
     startedAtIso: null,
@@ -68,7 +94,8 @@ export function PomodoroTimer({
   externalChapter,
   onSessionComplete,
 }: PomodoroTimerProps) {
-  const [state, setState] = useState<PomodoroPersisted>(() => readStored());
+  const [state, setState] = useState<TimerPersisted>(() => readStored());
+  const [customInput, setCustomInput] = useState<string>(() => String(readStored().customMinutes));
   const [lastHandledNonce, setLastHandledNonce] = useState<number>(0);
 
   useEffect(() => {
@@ -83,17 +110,30 @@ export function PomodoroTimer({
     if (!externalChapter || externalChapter.nonce === lastHandledNonce) return;
     setLastHandledNonce(externalChapter.nonce);
     setState((prev) => {
+      const now = Date.now();
       if (prev.chapterId === externalChapter.id && prev.running) {
-        return { ...prev, running: false, lastTickMs: Date.now() };
+        const rem = prev.targetEndMs
+          ? Math.max(0, Math.ceil((prev.targetEndMs - now) / 1000))
+          : prev.remainingSeconds;
+        return { ...prev, remainingSeconds: rem, running: false, lastTickMs: now, targetEndMs: null };
       }
       if (prev.chapterId === externalChapter.id && !prev.running && prev.remainingSeconds > 0) {
-        return { ...prev, running: true, lastTickMs: Date.now() };
+        return {
+          ...prev,
+          running: true,
+          lastTickMs: now,
+          targetEndMs: now + prev.remainingSeconds * 1000,
+        };
       }
+      const nextMode = prev.mode === 'custom' ? 'custom' : 'focus';
+      const total = getModeTotalSeconds(nextMode, prev.customMinutes);
       return {
-        mode: 'pomodoro',
-        remainingSeconds: MODE_SECONDS.pomodoro.seconds,
+        ...prev,
+        mode: nextMode,
+        remainingSeconds: total,
         running: true,
-        lastTickMs: Date.now(),
+        lastTickMs: now,
+        targetEndMs: now + total * 1000,
         chapterId: externalChapter.id,
         chapterTitle: externalChapter.title,
         startedAtIso: new Date().toISOString(),
@@ -103,28 +143,40 @@ export function PomodoroTimer({
 
   useEffect(() => {
     if (!state.running) return;
-    const id = window.setInterval(() => {
+    const syncFromTimestamp = () => {
       setState((prev) => {
         if (!prev.running) return prev;
-        const next = Math.max(0, prev.remainingSeconds - 1);
+        const now = Date.now();
+        const endMs = prev.targetEndMs ?? now + prev.remainingSeconds * 1000;
+        const next = Math.max(0, Math.ceil((endMs - now) / 1000));
         if (next === 0) {
-          if (prev.mode === 'pomodoro' && prev.chapterId && prev.startedAtIso) {
+          if ((prev.mode === 'focus' || prev.mode === 'custom') && prev.chapterId && prev.startedAtIso) {
             onSessionComplete({
               chapter_id: prev.chapterId,
               started_at: prev.startedAtIso,
               ended_at: new Date().toISOString(),
-              minutes: Math.round(MODE_SECONDS.pomodoro.seconds / 60),
+              minutes: Math.round(getModeTotalSeconds(prev.mode, prev.customMinutes) / 60),
             });
           }
-          return { ...prev, remainingSeconds: 0, running: false, lastTickMs: Date.now() };
+          return { ...prev, remainingSeconds: 0, running: false, lastTickMs: now, targetEndMs: null };
         }
-        return { ...prev, remainingSeconds: next, lastTickMs: Date.now() };
+        return { ...prev, remainingSeconds: next, lastTickMs: now, targetEndMs: endMs };
       });
-    }, 1000);
-    return () => window.clearInterval(id);
+    };
+    const id = window.setInterval(syncFromTimestamp, 500);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncFromTimestamp();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', syncFromTimestamp);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', syncFromTimestamp);
+    };
   }, [state.running, onSessionComplete]);
 
-  const totalSeconds = MODE_SECONDS[state.mode].seconds;
+  const totalSeconds = getModeTotalSeconds(state.mode, state.customMinutes);
   const elapsedFraction = Math.min(1, Math.max(0, (totalSeconds - state.remainingSeconds) / totalSeconds));
   const ringProgress = state.remainingSeconds === totalSeconds ? 0.38 : Math.max(0.04, elapsedFraction);
   const size = 156;
@@ -135,6 +187,22 @@ export function PomodoroTimer({
 
   const mins = String(Math.floor(state.remainingSeconds / 60)).padStart(2, '0');
   const secs = String(state.remainingSeconds % 60).padStart(2, '0');
+
+  function applyCustomMinutes() {
+    const parsed = parseInt(customInput, 10);
+    const clamped = Number.isFinite(parsed) ? Math.min(180, Math.max(1, parsed)) : DEFAULT_CUSTOM_MINUTES;
+    setCustomInput(String(clamped));
+    setState((prev) => ({
+      ...prev,
+      mode: 'custom',
+      customMinutes: clamped,
+      remainingSeconds: clamped * 60,
+      running: false,
+      lastTickMs: Date.now(),
+      targetEndMs: null,
+      startedAtIso: null,
+    }));
+  }
 
   return (
     <div className="card timer-card-body">
@@ -154,22 +222,51 @@ export function PomodoroTimer({
           value={state.mode}
           onChange={(e) => {
             const mode = e.target.value as TimerMode;
-            setState({
+            setState((prev) => ({
+              ...prev,
               mode,
-              remainingSeconds: MODE_SECONDS[mode].seconds,
+              remainingSeconds: getModeTotalSeconds(mode, prev.customMinutes),
               running: false,
               lastTickMs: Date.now(),
-              chapterId: state.chapterId,
-              chapterTitle: state.chapterTitle,
+              targetEndMs: null,
               startedAtIso: null,
-            });
+            }));
           }}
         >
-          <option value="pomodoro">Pomodoro</option>
-          <option value="short_break">Short Break</option>
-          <option value="long_break">Long Break</option>
+          <option value="focus">Focus (25m)</option>
+          <option value="short_break">Short Break (5m)</option>
+          <option value="long_break">Long Break (15m)</option>
+          <option value="custom">Custom</option>
         </select>
       </div>
+
+      {state.mode === 'custom' && (
+        <form
+          className="timer-custom-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            applyCustomMinutes();
+          }}
+        >
+          <label htmlFor="custom-timer-minutes" className="sr-only">
+            Custom timer minutes
+          </label>
+          <input
+            id="custom-timer-minutes"
+            type="number"
+            min={1}
+            max={180}
+            className="timer-custom-input"
+            value={customInput}
+            onChange={(e) => setCustomInput(e.target.value)}
+            aria-label="Custom minutes (1 to 180)"
+          />
+          <span className="timer-custom-unit">min</span>
+          <button type="submit" className="timer-custom-set-btn">
+            Set
+          </button>
+        </form>
+      )}
 
       <div className="timer-ring-wrap">
         <svg className="timer-rays" width="28" height="36" viewBox="0 0 28 36" fill="none" aria-hidden="true">
@@ -197,7 +294,7 @@ export function PomodoroTimer({
 
         <div className="timer-center-text" aria-live="polite">
           <div className="timer-digits">{mins}:{secs}</div>
-          <div className="timer-sublabel">{MODE_SECONDS[state.mode].sub}</div>
+          <div className="timer-sublabel">{getModeSublabel(state.mode)}</div>
         </div>
       </div>
 
@@ -212,13 +309,27 @@ export function PomodoroTimer({
           type="button"
           className="btn-timer-primary"
           onClick={() =>
-            setState((prev) => ({
-              ...prev,
-              running: !prev.running,
-              remainingSeconds: prev.remainingSeconds === 0 ? MODE_SECONDS[prev.mode].seconds : prev.remainingSeconds,
-              startedAtIso: prev.startedAtIso ?? new Date().toISOString(),
-              lastTickMs: Date.now(),
-            }))
+            setState((prev) => {
+              const now = Date.now();
+              if (prev.running) {
+                const rem = prev.targetEndMs
+                  ? Math.max(0, Math.ceil((prev.targetEndMs - now) / 1000))
+                  : prev.remainingSeconds;
+                return { ...prev, remainingSeconds: rem, running: false, lastTickMs: now, targetEndMs: null };
+              }
+              const rem =
+                prev.remainingSeconds === 0
+                  ? getModeTotalSeconds(prev.mode, prev.customMinutes)
+                  : prev.remainingSeconds;
+              return {
+                ...prev,
+                running: true,
+                remainingSeconds: rem,
+                startedAtIso: prev.startedAtIso ?? new Date().toISOString(),
+                lastTickMs: now,
+                targetEndMs: now + rem * 1000,
+              };
+            })
           }
         >
           <Icon name={state.running ? 'pause' : 'play'} size={14} />
@@ -230,9 +341,10 @@ export function PomodoroTimer({
           onClick={() =>
             setState((prev) => ({
               ...prev,
-              remainingSeconds: MODE_SECONDS[prev.mode].seconds,
+              remainingSeconds: getModeTotalSeconds(prev.mode, prev.customMinutes),
               running: false,
               lastTickMs: Date.now(),
+              targetEndMs: null,
               startedAtIso: null,
             }))
           }
