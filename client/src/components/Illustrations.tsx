@@ -1,12 +1,28 @@
-export function CompassLogo({ size = 40 }: { size?: number }) {
+export function CompassLogo({ size = 56 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 48 48" fill="none" aria-hidden="true">
-      <circle cx="24" cy="24" r="18" stroke="#F6F1E8" strokeWidth="2.4" />
-      <circle cx="24" cy="24" r="13.5" stroke="#B8D1BC" strokeWidth="1" strokeDasharray="2 3" />
-      <path d="M24 2.5V8M24 40V45.5M2.5 24H8M40 24H45.5" stroke="#F6F1E8" strokeWidth="2" strokeLinecap="round" />
-      <path d="M24 9L28.2 19.8L39 24L28.2 28.2L24 39L19.8 28.2L9 24L19.8 19.8L24 9Z" fill="#F6F1E8" />
-      <path d="M24 14L26.5 21.5L34 24L26.5 26.5L24 34L21.5 26.5L14 24L21.5 21.5L24 14Z" fill="#193D35" />
-      <circle cx="24" cy="24" r="2.6" fill="#F4BC62" />
+    <svg
+      viewBox="0 0 64 64"
+      width={size}
+      height={size}
+      fill="none"
+      aria-hidden="true"
+    >
+      {/* Thin outer ring */}
+      <circle cx="32" cy="32" r="19.5" stroke="#F6F1DE" strokeWidth="2.1" />
+      {/* Top 4-point star */}
+      <path d="M32 4.5 L33.8 10.7 L39.5 12.5 L33.8 14.3 L32 18.5 L30.2 14.3 L24.5 12.5 L30.2 10.7 Z" fill="#F6F1DE" />
+      {/* Sleek East, South, West cardinal needles */}
+      <path d="M32 46.5 L33.4 52 L32 59.5 L30.6 52 Z" fill="#F6F1DE" />
+      <path d="M4.5 32 L12 30.6 L17.5 32 L12 33.4 Z" fill="#F6F1DE" />
+      <path d="M59.5 32 L52 33.4 L46.5 32 L52 30.6 Z" fill="#F6F1DE" />
+      {/* Secondary cross-needle: gold NW pointer + cream SE tail */}
+      <path d="M30 30 L19.5 21.5 L28 32 Z" fill="#E9B44C" />
+      <path d="M34 34 L41.5 41.5 L32 36 Z" fill="#F6F1DE" />
+      {/* Main tilted compass needle (split-shaded) */}
+      <path d="M48.5 15.5 L28.5 28.5 L15.5 48.5 L35.5 35.5 Z" fill="#F6F1DE" />
+      <path d="M48.5 15.5 L35.5 35.5 L15.5 48.5 L32 32 Z" fill="#DCEADE" />
+      {/* Center dark-green pivot */}
+      <circle cx="32" cy="32" r="3.6" fill="#193D35" />
     </svg>
   );
 }

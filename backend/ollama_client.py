@@ -940,3 +940,237 @@ def parse_syllabus_image_with_ai(
         raise OllamaUnavailableError(
             f"Could not parse structured syllabus from image ({exc}). Try a clearer photo, upload a PDF, or add manually."
         ) from exc
+
+
+def validate_ai_study_plan(
+    raw_obj: Any,
+    *,
+    from_date: str,
+    default_daily_minutes: int,
+    availability_by_date: dict[str, int] | None,
+    chapters_by_id: dict[int, dict[str, Any]],
+    exclude_exam_day: bool = True,
+    enforce_no_gaps: bool = True,
+) -> dict[str, Any]:
+    """Validate AI-generated study plan JSON against all hard constraints."""
+    from datetime import date as _date
+
+    if not isinstance(raw_obj, dict):
+        raise ValueError("AI plan must be a JSON object.")
+    raw_allocs = raw_obj.get("allocations")
+    if not isinstance(raw_allocs, list):
+        raise ValueError("AI plan JSON must contain an 'allocations' array.")
+
+    overrides = availability_by_date or {}
+    from_d = _date.fromisoformat(from_date)
+    seen_pairs: set[tuple[str, int]] = set()
+    used_by_date: dict[str, int] = {}
+    used_by_topic: dict[int, int] = {}
+    validated: list[dict[str, Any]] = []
+
+    for idx, item in enumerate(raw_allocs):
+        if not isinstance(item, dict):
+            raise ValueError(f"Allocation #{idx + 1} is not an object.")
+        d_str = str(item.get("date") or "").strip()
+        try:
+            d_obj = _date.fromisoformat(d_str)
+        except ValueError as exc:
+            raise ValueError(f"Allocation #{idx + 1} has invalid date '{d_str}'.") from exc
+        if d_obj < from_d:
+            raise ValueError(f"Allocation #{idx + 1} schedules past date '{d_str}' before '{from_date}'.")
+
+        raw_tid = item.get("topic_id", item.get("chapter_id"))
+        try:
+            tid = int(raw_tid)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Allocation #{idx + 1} has invalid topic_id '{raw_tid}'.") from exc
+        if tid not in chapters_by_id:
+            raise ValueError(f"Allocation #{idx + 1} references unknown topic_id {tid}.")
+
+        ch = chapters_by_id[tid]
+        if ch.get("status") == "completed" or int(ch.get("remaining_minutes", 0)) <= 0:
+            raise ValueError(f"Allocation #{idx + 1} schedules already-completed topic_id {tid}.")
+
+        raw_dur = item.get("duration_minutes", item.get("minutes"))
+        try:
+            dur = int(raw_dur)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Allocation #{idx + 1} has invalid duration_minutes '{raw_dur}'.") from exc
+        if dur <= 0:
+            raise ValueError(f"Allocation #{idx + 1} has non-positive duration {dur}.")
+
+        pair = (d_str, tid)
+        if pair in seen_pairs:
+            raise ValueError(f"Duplicate allocation for topic_id {tid} on {d_str}.")
+        seen_pairs.add(pair)
+
+        exam_str = str(ch.get("exam_date") or "").strip()
+        if exam_str:
+            exam_d = _date.fromisoformat(exam_str)
+            if (exclude_exam_day and d_obj >= exam_d) or (not exclude_exam_day and d_obj > exam_d):
+                raise ValueError(
+                    f"Topic '{ch.get('title')}' scheduled on {d_str}, which is on/after exam date {exam_str}."
+                )
+
+        cap = int(overrides[d_str]) if d_str in overrides else int(default_daily_minutes)
+        next_day_total = used_by_date.get(d_str, 0) + dur
+        if next_day_total > cap:
+            raise ValueError(
+                f"Day {d_str} exceeds daily limit ({next_day_total} min > {cap} min)."
+            )
+        used_by_date[d_str] = next_day_total
+
+        next_topic_total = used_by_topic.get(tid, 0) + dur
+        rem_allowed = int(ch["remaining_minutes"])
+        if next_topic_total > rem_allowed:
+            raise ValueError(
+                f"Topic {tid} total scheduled minutes ({next_topic_total}) exceeds remaining ({rem_allowed})."
+            )
+        used_by_topic[tid] = next_topic_total
+
+        validated.append(
+            {
+                "chapter_id": tid,
+                "subject_id": int(ch["subject_id"]),
+                "chapter_title": str(ch["title"]),
+                "subject_name": str(ch["subject_name"]),
+                "date": d_str,
+                "minutes": dur,
+                "difficulty": int(ch["difficulty"]),
+                "exam_date": exam_str,
+                "sort_order": idx,
+            }
+        )
+
+    validated.sort(key=lambda a: (a["date"], a["sort_order"]))
+    for pos, a in enumerate(validated):
+        a["sort_order"] = pos
+
+    raw_rev = raw_obj.get("revision_days") or []
+    revision_days: list[dict[str, str]] = []
+    revision_dates_set: set[str] = set()
+    if isinstance(raw_rev, list):
+        for r in raw_rev:
+            if isinstance(r, dict) and r.get("date") and r.get("subject"):
+                rd = str(r["date"]).strip()
+                try:
+                    if _date.fromisoformat(rd) >= from_d:
+                        revision_dates_set.add(rd)
+                        revision_days.append(
+                            {
+                                "date": rd,
+                                "subject": str(r["subject"]).strip(),
+                                "note": str(r.get("note") or "Revision").strip(),
+                            }
+                        )
+                except ValueError:
+                    continue
+
+    # Enforce starting from today (from_date) and no unexplained gaps
+    if enforce_no_gaps and validated:
+        from datetime import timedelta as _timedelta
+        first_cap = int(overrides[from_date]) if from_date in overrides else int(default_daily_minutes)
+        if first_cap > 0 and used_by_date.get(from_date, 0) == 0 and from_date not in revision_dates_set:
+            raise ValueError(f"Plan must start on today ({from_date}), not skip today.")
+        max_d = _date.fromisoformat(validated[-1]["date"])
+        cursor_d = from_d
+        while cursor_d < max_d:
+            c_str = cursor_d.isoformat()
+            c_cap = int(overrides[c_str]) if c_str in overrides else int(default_daily_minutes)
+            if c_cap > 0 and used_by_date.get(c_str, 0) == 0 and c_str not in revision_dates_set:
+                raise ValueError(f"Plan has an unexplained gap day on {c_str} before later study tasks.")
+            cursor_d += _timedelta(days=1)
+
+    return {"allocations": validated, "revision_days": revision_days}
+
+
+def generate_study_plan_with_ai(
+    *,
+    from_date: str,
+    default_daily_minutes: int,
+    availability_by_date: dict[str, int] | None,
+    chapters: list[dict[str, Any]],
+    backlog: list[dict[str, Any]],
+    exclude_exam_day: bool = True,
+) -> dict[str, Any]:
+    """
+    Generate a study plan via the configured AI provider (Gemini or Ollama),
+    sending only anonymized topic/date/limit data (no personal details),
+    validating strictly and retrying once on validation failure.
+    """
+    pending = [
+        c for c in chapters
+        if c.get("status") != "completed" and int(c.get("remaining_minutes", 0)) > 0
+    ]
+    if not pending:
+        return {"allocations": [], "revision_days": []}
+
+    chapters_by_id = {int(c["id"]): c for c in pending}
+    backlog_ids = {int(b["chapter_id"]) for b in backlog}
+
+    # Strictly anonymized payload: no user name, email, university, course, or semester
+    ai_input = {
+        "today": from_date,
+        "daily_study_limit_minutes": int(default_daily_minutes),
+        "date_overrides": availability_by_date or {},
+        "topics": [
+            {
+                "topic_id": int(c["id"]),
+                "subject": str(c["subject_name"]),
+                "title": str(c["title"]),
+                "remaining_minutes": int(c["remaining_minutes"]),
+                "difficulty": int(c["difficulty"]),
+                "exam_date": str(c.get("exam_date") or "").strip() or None,
+                "in_backlog": int(c["id"]) in backlog_ids,
+            }
+            for c in pending
+        ],
+    }
+
+    system_prompt = (
+        "You are an expert university study planner. Return ONLY valid JSON (no markdown, no prose). "
+        "Create a realistic daily study schedule using these strict rules:\n"
+        "1. Output JSON schema: {\"allocations\": [{\"date\": \"YYYY-MM-DD\", \"subject\": \"...\", "
+        "\"topic_id\": <int>, \"duration_minutes\": <int>}], \"revision_days\": [{\"date\": \"YYYY-MM-DD\", "
+        "\"subject\": \"...\", \"note\": \"Revision\"}]}.\n"
+        "2. Start scheduling from today (the 'today' field) and fill consecutive study days with NO empty gap days before later tasks.\n"
+        "3. Order topics from basics/foundations to advanced within each subject.\n"
+        "4. Give higher priority to nearer exam dates and backlog topics.\n"
+        "5. Reserve 1-3 revision days right before each exam when there is enough time, with study tasks on the days before them.\n"
+        "6. NEVER schedule any date before today, NEVER exceed daily_study_limit_minutes (or date_overrides) on any date, "
+        "NEVER schedule a topic on or after its exam_date, NEVER invent topic_ids, and NEVER duplicate the same topic_id on the same date.\n"
+        "7. Do not schedule more total minutes for a topic_id than its remaining_minutes."
+    )
+
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": json.dumps(ai_input)},
+    ]
+
+    last_err: Exception | None = None
+    for attempt in range(2):
+        raw = _chat_ollama(messages, json_mode=True)
+        try:
+            parsed = _extract_json_object(raw)
+            return validate_ai_study_plan(
+                parsed,
+                from_date=from_date,
+                default_daily_minutes=default_daily_minutes,
+                availability_by_date=availability_by_date,
+                chapters_by_id=chapters_by_id,
+                exclude_exam_day=exclude_exam_day,
+            )
+        except Exception as exc:
+            last_err = exc
+            if attempt == 0:
+                messages.append({"role": "assistant", "content": raw[:2000]})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Your JSON failed server validation: {exc}. "
+                            "Fix all issues and return valid JSON only."
+                        ),
+                    }
+                )
+    raise ValueError(f"AI plan validation failed after retry: {last_err}")

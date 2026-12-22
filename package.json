@@ -10,6 +10,9 @@
     "build": "npm --prefix client install && npm --prefix client run build",
     "start": "python -m uvicorn backend.main:app --host 127.0.0.1 --port 3005",
     "desktop": "python desktop/app.py",
+    "tauri:dev": "npx @tauri-apps/cli@2 dev",
+    "tauri:build": "npx @tauri-apps/cli@2 build",
+    "cap:sync": "npm --prefix client run build:native && npx --prefix client cap sync",
     "test": "python -m pytest tests/test_backend.py -v",
     "typecheck": "npm --prefix client run typecheck"
   },

@@ -1,11 +1,14 @@
 import { useEffect, useState } from 'react';
-import { api, type OllamaStatus, type User } from '../api.ts';
+import type { User } from '../api.ts';
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx';
 import { formatMinutes, formatShortDate } from '../utils/format.ts';
+
+export type AppStatusState = 'checking' | 'online' | 'offline' | 'server_unavailable';
 
 interface SettingsPageProps {
   user: User;
   availability: { default_daily_minutes: number; overrides: Array<{ date: string; minutes: number }> };
+  appStatus: AppStatusState;
   onUpdateProfile: (input: Partial<Pick<User, 'name' | 'university' | 'course' | 'semester' | 'default_daily_minutes'>>) => Promise<void>;
   onUpsertOverride: (date: string, minutes: number | null) => Promise<void>;
   onLoadSampleData: () => Promise<void>;
@@ -16,6 +19,7 @@ interface SettingsPageProps {
 export function SettingsPage({
   user,
   availability,
+  appStatus,
   onUpdateProfile,
   onUpsertOverride,
   onLoadSampleData,
@@ -29,7 +33,6 @@ export function SettingsPage({
   const [defaultMins, setDefaultMins] = useState(String(availability.default_daily_minutes));
   const [overrideDate, setOverrideDate] = useState('');
   const [overrideMins, setOverrideMins] = useState('0');
-  const [aiStatus, setAiStatus] = useState<OllamaStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -45,10 +48,6 @@ export function SettingsPage({
   useEffect(() => {
     setDefaultMins(String(availability.default_daily_minutes));
   }, [availability.default_daily_minutes]);
-
-  useEffect(() => {
-    void api.getAiStatus().then(setAiStatus).catch(() => setAiStatus(null));
-  }, []);
 
   async function handleSaveProfile(e: React.FormEvent) {
     e.preventDefault();
@@ -116,7 +115,7 @@ export function SettingsPage({
       <div className="page-header" style={{ marginBottom: 4 }}>
         <div>
           <h1>Settings</h1>
-          <p>Account profile, daily study limit, local Ollama AI status, and data management.</p>
+          <p>Account profile, daily study limit, app status, and data management.</p>
         </div>
         <button type="button" className="btn btn-secondary" onClick={onSignOut}>
           Sign Out
@@ -126,25 +125,41 @@ export function SettingsPage({
       {feedback && <div className="banner banner-success">{feedback}</div>}
       {saveError && <div className="banner banner-error">{saveError}</div>}
 
-      {/* Ollama Status */}
+      {/* App Status */}
       <div className="card">
-        <div className="card-header">
+        <div className="card-header" style={{ marginBottom: 0 }}>
           <div>
-            <h2 className="card-title-row">Local AI Status (Ollama)</h2>
+            <h2 className="card-title-row">App Status</h2>
             <p className="card-subtitle">
-              {aiStatus ? aiStatus.message : 'Checking local Ollama connection…'}
+              {appStatus === 'online'
+                ? 'All systems are connected and ready.'
+                : appStatus === 'offline'
+                  ? "You're offline. Check your internet connection."
+                  : appStatus === 'server_unavailable'
+                    ? 'Server unavailable. Your device is online, but the backend could not be reached.'
+                    : 'Checking connection…'}
             </p>
           </div>
-          <span className={`badge ${aiStatus?.available ? 'badge-success' : 'badge-warning'}`}>
-            {aiStatus?.available ? 'Connected' : 'Unavailable'}
+          <span
+            className={`badge ${
+              appStatus === 'online'
+                ? 'badge-success'
+                : appStatus === 'offline'
+                  ? 'badge-warning'
+                  : appStatus === 'server_unavailable'
+                    ? 'badge-danger'
+                    : 'badge-neutral'
+            }`}
+          >
+            {appStatus === 'online'
+              ? 'Online'
+              : appStatus === 'offline'
+                ? "You're offline"
+                : appStatus === 'server_unavailable'
+                  ? 'Server unavailable'
+                  : 'Checking…'}
           </span>
         </div>
-        {aiStatus && (
-          <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', display: 'flex', gap: 16, flexWrap: 'wrap' }}>
-            <span>Endpoint: <code className="mono">{aiStatus.base_url}</code></span>
-            <span>Model: <code className="mono">{aiStatus.configured_model}</code></span>
-          </div>
-        )}
       </div>
 
       {/* Profile & Daily Limit */}

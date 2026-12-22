@@ -137,9 +137,19 @@ def init_schema(conn: sqlite3.Connection) -> None:
             date TEXT NOT NULL CHECK(length(date) = 10),
             minutes INTEGER NOT NULL CHECK(minutes > 0),
             completed INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
             FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE,
             UNIQUE (user_id, chapter_id, date)
+        );
+
+        CREATE TABLE IF NOT EXISTS plan_revision_days (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            date TEXT NOT NULL CHECK(length(date) = 10),
+            subject_name TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT 'Revision',
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
         );
 
         CREATE TABLE IF NOT EXISTS study_sessions (
@@ -248,6 +258,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE chapters ADD COLUMN source_pages_json TEXT NOT NULL DEFAULT '[]'")
     if "is_explicit_chapter" not in chap_cols:
         conn.execute("ALTER TABLE chapters ADD COLUMN is_explicit_chapter INTEGER NOT NULL DEFAULT 1")
+
+    alloc_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(allocations)").fetchall()}
+    if "sort_order" not in alloc_cols:
+        conn.execute("ALTER TABLE allocations ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
 
     conn.commit()
 

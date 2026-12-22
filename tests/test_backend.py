@@ -1141,3 +1141,270 @@ def test_exam_date_planning_far_near_multiple_and_none(client: TestClient):
     assert any(a["id"] == first_id and a["completed"] for a in plan_after["allocations"])
     assert all(a["date"] < "2026-12-30" for a in plan_after["allocations"] if a["subject_id"] == s_far["id"])
     assert c_far["id"] != c_near_1["id"]
+
+
+def test_ai_study_plan_validation_retry_fallback_privacy_and_rate_limit(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    import json
+    from backend import ollama_client
+
+    _signup(client, "Secret Student Name", "secret.email@example.com")
+    client.patch(
+        "/api/auth/me?today=2026-12-22",
+        json={"university": "Secret Univ", "course": "Secret Course", "default_daily_minutes": 120},
+    )
+    s = client.post(
+        "/api/subjects?today=2026-12-22",
+        json={"name": "Algorithms", "exam_date": "2026-12-26"},
+    ).json()
+    ch = client.post(
+        "/api/chapters",
+        json={"subject_id": s["id"], "title": "Sorting Basics", "estimated_minutes": 60, "difficulty": 1},
+    ).json()
+
+    captured_prompts: list[str] = []
+    calls = {"count": 0}
+
+    def mock_chat(messages, *, json_mode=False):
+        calls["count"] += 1
+        captured_prompts.append(json.dumps(messages))
+        if calls["count"] == 1:
+            # First attempt invalid: exceeds daily limit & uses exam date
+            return json.dumps(
+                {
+                    "allocations": [
+                        {"date": "2026-12-26", "subject": "Algorithms", "topic_id": ch["id"], "duration_minutes": 150}
+                    ]
+                }
+            )
+        # Retry succeeds with valid JSON
+        return json.dumps(
+            {
+                "allocations": [
+                    {"date": "2026-12-22", "subject": "Algorithms", "topic_id": ch["id"], "duration_minutes": 60}
+                ],
+                "revision_days": [{"date": "2026-12-25", "subject": "Algorithms", "note": "Final review"}],
+            }
+        )
+
+    monkeypatch.setattr(ollama_client, "_chat_ollama", mock_chat)
+
+    res1 = client.post(
+        "/api/plan/ai-preview?today=2026-12-22",
+        json={"from_date": "2026-12-22", "subject_ids": [s["id"]]},
+    )
+    assert res1.status_code == 200
+    data1 = res1.json()
+    assert calls["count"] == 2  # retried once!
+    assert data1["planner_mode"] == "ai"
+    assert len(data1["proposed_allocations"]) == 1
+    assert data1["ai_revision_days"][0]["date"] == "2026-12-25"
+
+    # Privacy check: no personal details sent to AI
+    joined_prompts = "\n".join(captured_prompts)
+    assert "Secret Student Name" not in joined_prompts
+    assert "secret.email@example.com" not in joined_prompts
+    assert "Secret Univ" not in joined_prompts
+    assert "Secret Course" not in joined_prompts
+
+    # Accept saves the AI-generated allocations
+    commit = client.post(
+        "/api/plan/commit?today=2026-12-22",
+        json={
+            "from_date": "2026-12-22",
+            "subject_ids": [s["id"]],
+            "proposed_allocations": data1["proposed_allocations"],
+        },
+    )
+    assert commit.status_code == 200
+    assert commit.json()["plan"]["allocations"][0]["chapter_id"] == ch["id"]
+
+    # Reject invalid proposed_allocations on commit (e.g. unknown topic_id)
+    bad_commit = client.post(
+        "/api/plan/commit?today=2026-12-22",
+        json={
+            "from_date": "2026-12-22",
+            "subject_ids": [s["id"]],
+            "proposed_allocations": [
+                {"date": "2026-12-22", "subject": "Algorithms", "topic_id": 999999, "duration_minutes": 30}
+            ],
+        },
+    )
+    assert bad_commit.status_code == 400
+
+    # If AI fails both attempts -> falls back to deterministic planner
+    def mock_always_bad(messages, *, json_mode=False):
+        return json.dumps(
+            {"allocations": [{"date": "2020-01-01", "subject": "Algorithms", "topic_id": ch["id"], "duration_minutes": 60}]}
+        )
+
+    monkeypatch.setattr(ollama_client, "_chat_ollama", mock_always_bad)
+    res2 = client.post(
+        "/api/plan/ai-preview?today=2026-12-22",
+        json={"from_date": "2026-12-22", "subject_ids": [s["id"]]},
+    )
+    assert res2.status_code == 200
+    assert res2.json()["planner_mode"] == "fallback"
+    assert len(res2.json()["proposed_allocations"]) == 1
+
+    # Rate limit triggers 429 after 5 requests in 60s (we already made 2)
+    for _ in range(3):
+        r = client.post("/api/plan/ai-preview?today=2026-12-22", json={"from_date": "2026-12-22", "subject_ids": [s["id"]]})
+        assert r.status_code == 200
+    limited = client.post("/api/plan/ai-preview?today=2026-12-22", json={"from_date": "2026-12-22", "subject_ids": [s["id"]]})
+    assert limited.status_code == 429
+
+
+def test_plan_starts_from_today_and_persists_identically_across_reload_and_signin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import json
+    from backend import ollama_client
+
+    db_file = str(tmp_path / "persist.db")
+    app = create_app(db_path=db_file)
+    c = TestClient(app)
+    _signup(c, "Persist Planner", "persist@example.com", password="Password123!")
+
+    s = c.post(
+        "/api/subjects?today=2026-12-22",
+        json={"name": "Networks", "exam_date": "2026-12-26"},
+    ).json()
+    c_adv = c.post(
+        "/api/chapters",
+        json={"subject_id": s["id"], "title": "Routing (Advanced)", "estimated_minutes": 60, "difficulty": 3},
+    ).json()
+    c_basic = c.post(
+        "/api/chapters",
+        json={"subject_id": s["id"], "title": "OSI Model (Basics)", "estimated_minutes": 60, "difficulty": 1},
+    ).json()
+
+    ai_calls = {"count": 0}
+
+    def mock_ai(messages, *, json_mode=False):
+        ai_calls["count"] += 1
+        if ai_calls["count"] == 1:
+            # First attempt skips today (2026-12-22) -> must be rejected!
+            return json.dumps(
+                {
+                    "allocations": [
+                        {"date": "2026-12-23", "subject": "Networks", "topic_id": c_basic["id"], "duration_minutes": 60},
+                        {"date": "2026-12-24", "subject": "Networks", "topic_id": c_adv["id"], "duration_minutes": 60},
+                    ]
+                }
+            )
+        # Retry starts from today (2026-12-22) with basics first, no gaps, and revision day before exam
+        return json.dumps(
+            {
+                "allocations": [
+                    {"date": "2026-12-22", "subject": "Networks", "topic_id": c_basic["id"], "duration_minutes": 60},
+                    {"date": "2026-12-22", "subject": "Networks", "topic_id": c_adv["id"], "duration_minutes": 60},
+                ],
+                "revision_days": [{"date": "2026-12-25", "subject": "Networks", "note": "Revision"}],
+            }
+        )
+
+    monkeypatch.setattr(ollama_client, "_chat_ollama", mock_ai)
+
+    prev = c.post(
+        "/api/plan/ai-preview?today=2026-12-22",
+        json={"from_date": "2026-12-22", "subject_ids": [s["id"]]},
+    ).json()
+    assert ai_calls["count"] == 2
+    assert prev["planner_mode"] == "ai"
+
+    commit = c.post(
+        "/api/plan/commit?today=2026-12-22",
+        json={
+            "from_date": "2026-12-22",
+            "subject_ids": [s["id"]],
+            "proposed_allocations": prev["proposed_allocations"],
+            "revision_days": prev["ai_revision_days"],
+        },
+    ).json()
+    saved_plan = commit["plan"]
+    # Exact order preserved (basics before advanced even though advanced has higher difficulty!)
+    assert [a["chapter_id"] for a in saved_plan["allocations"]] == [c_basic["id"], c_adv["id"]]
+    assert saved_plan["revision_days"] == [{"date": "2026-12-25", "subject": "Networks", "note": "Revision"}]
+
+    # Mark first task completed
+    first_alloc_id = saved_plan["allocations"][0]["id"]
+    c.patch(f"/api/allocations/{first_alloc_id}", json={"completed": True})
+
+    # Make sure AI is NOT called on reload or sign-in
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("AI must not be called on reload/login!")
+
+    monkeypatch.setattr(ollama_client, "_chat_ollama", fail_if_called)
+
+    # Reload
+    reloaded = c.get("/api/plan?today=2026-12-22").json()
+    assert [(a["date"], a["chapter_id"], a["minutes"], a["completed"]) for a in reloaded["allocations"]] == [
+        ("2026-12-22", c_basic["id"], 60, True),
+        ("2026-12-22", c_adv["id"], 60, False),
+    ]
+    assert reloaded["revision_days"] == saved_plan["revision_days"]
+
+    # Sign out and sign back in (mocking OTP email capture)
+    from backend import main as main_mod
+    captured_otp: dict[str, str] = {}
+    monkeypatch.setattr(
+        main_mod,
+        "send_otp_email",
+        lambda *, to_email, code, purpose: captured_otp.update({"code": code}),
+    )
+    c.post("/api/auth/signout")
+    si = c.post("/api/auth/signin", json={"email": "persist@example.com", "password": "Password123!"})
+    assert si.status_code == 200
+    vo = c.post(
+        "/api/auth/signin/verify-otp",
+        json={"email": "persist@example.com", "otp": captured_otp["code"], "challenge_token": si.json()["challenge_token"]},
+    )
+    assert vo.status_code == 200
+    after_login = c.get("/api/plan?today=2026-12-22").json()
+    assert [(a["date"], a["chapter_id"], a["minutes"], a["completed"]) for a in after_login["allocations"]] == [
+        ("2026-12-22", c_basic["id"], 60, True),
+        ("2026-12-22", c_adv["id"], 60, False),
+    ]
+    assert after_login["revision_days"] == saved_plan["revision_days"]
+
+    # Also test workspace/restore on a fresh instance preserves exact allocations & revision_days
+    app2 = create_app(db_path=str(tmp_path / "fresh_instance.db"))
+    c2 = TestClient(app2)
+    _signup(c2, "Persist Planner", "persist2@example.com")
+    # Re-create session via fresh app restore using exported data
+    subs_payload = [
+        {
+            "name": "Networks",
+            "exam_date": "2026-12-26",
+            "chapters": [
+                {"title": "Routing (Advanced)", "estimated_minutes": 60, "remaining_minutes": 60, "difficulty": 3, "status": "todo"},
+                {"title": "OSI Model (Basics)", "estimated_minutes": 60, "remaining_minutes": 60, "difficulty": 1, "status": "todo"},
+            ],
+        }
+    ]
+    restored = c2.post(
+        "/api/workspace/restore",
+        json={
+            "today": "2026-12-23",
+            "default_daily_minutes": 180,
+            "overrides": [],
+            "subjects": subs_payload,
+            "allocations": [
+                {"subject_name": "Networks", "chapter_title": "OSI Model (Basics)", "date": "2026-12-22", "minutes": 60, "completed": True},
+                {"subject_name": "Networks", "chapter_title": "Routing (Advanced)", "date": "2026-12-22", "minutes": 60, "completed": False},
+            ],
+            "revision_days": [{"date": "2026-12-25", "subject": "Networks", "note": "Revision"}],
+            "recent_sessions": [],
+        },
+    ).json()
+    restored_plan = restored["plan"]
+    # On new day (2026-12-23), plan is NOT regenerated; exact dates, order, and completion preserved; missed incomplete task moves to backlog!
+    assert [(a["date"], a["chapter_title"], a["minutes"], a["completed"]) for a in restored_plan["allocations"]] == [
+        ("2026-12-22", "OSI Model (Basics)", 60, True),
+        ("2026-12-22", "Routing (Advanced)", 60, False),
+    ]
+    assert restored_plan["revision_days"] == [{"date": "2026-12-25", "subject": "Networks", "note": "Revision"}]
+    assert len(restored_plan["backlog"]) == 1
+    assert restored_plan["backlog"][0]["chapter_title"] == "Routing (Advanced)"

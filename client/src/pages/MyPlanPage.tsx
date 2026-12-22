@@ -49,6 +49,24 @@ export function MyPlanPage({
         </div>
       </div>
 
+      {plan.revision_days && plan.revision_days.length > 0 && (
+        <div className="card">
+          <div className="card-header" style={{ marginBottom: 8 }}>
+            <div>
+              <h2 className="card-title-row">Saved Revision Days ({plan.revision_days.length})</h2>
+              <p className="card-subtitle">Dedicated revision days reserved before your exams.</p>
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {plan.revision_days.map((rd, idx) => (
+              <span key={`${rd.date}-${rd.subject}-${idx}`} className="badge badge-primary">
+                {formatShortDate(rd.date)} — {rd.subject}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
       {(plan.shortage_minutes ?? 0) > 0 && (
         <div className="banner banner-warning" style={{ marginBottom: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', width: '100%' }}>

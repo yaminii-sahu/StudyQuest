@@ -1,0 +1,9 @@
+client/android
+client/ios
+src-tauri
+desktop
+node_modules
+client/node_modules
+.pytest_cache
+backend/data
+backend/.env

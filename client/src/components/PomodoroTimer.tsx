@@ -1,5 +1,10 @@
 import { useEffect, useState } from 'react';
 import { Icon } from './Illustrations.tsx';
+import {
+  cancelTimerEndNotification,
+  fireForegroundTimerNotification,
+  scheduleTimerEndNotification,
+} from '../utils/native.ts';
 
 export type TimerMode = 'focus' | 'short_break' | 'long_break' | 'custom';
 
@@ -142,6 +147,21 @@ export function PomodoroTimer({
   }, [externalChapter, lastHandledNonce]);
 
   useEffect(() => {
+    if (state.running && state.targetEndMs) {
+      const title =
+        state.mode === 'short_break' || state.mode === 'long_break'
+          ? 'Break Finished!'
+          : 'Focus Session Complete!';
+      const body = state.chapterTitle
+        ? `Great work on ${state.chapterTitle}.`
+        : 'Time is up! Take a breather or log your progress.';
+      void scheduleTimerEndNotification(state.targetEndMs, title, body);
+    } else if (!state.running) {
+      void cancelTimerEndNotification();
+    }
+  }, [state.running, state.targetEndMs, state.mode, state.chapterTitle]);
+
+  useEffect(() => {
     if (!state.running) return;
     const syncFromTimestamp = () => {
       setState((prev) => {
@@ -150,6 +170,14 @@ export function PomodoroTimer({
         const endMs = prev.targetEndMs ?? now + prev.remainingSeconds * 1000;
         const next = Math.max(0, Math.ceil((endMs - now) / 1000));
         if (next === 0) {
+          const doneTitle =
+            prev.mode === 'short_break' || prev.mode === 'long_break'
+              ? 'Break Finished!'
+              : 'Focus Session Complete!';
+          const doneBody = prev.chapterTitle
+            ? `Great work on ${prev.chapterTitle}.`
+            : 'Time is up! Take a breather or log your progress.';
+          fireForegroundTimerNotification(doneTitle, doneBody);
           if ((prev.mode === 'focus' || prev.mode === 'custom') && prev.chapterId && prev.startedAtIso) {
             onSessionComplete({
               chapter_id: prev.chapterId,

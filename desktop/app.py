@@ -54,7 +54,7 @@ def main() -> None:
 
     _wait_for_server(url)
 
-    icon_path = ROOT / "client" / "public" / "icons" / "icon-192.png"
+    icon_path = ROOT / "client" / "public" / "icons" / "studyquest-icon-192.png"
     webview.create_window(
         "StudyQuest",
         url,

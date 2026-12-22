@@ -20,6 +20,7 @@ import { ProgressPage } from './pages/ProgressPage.tsx';
 import { SettingsPage } from './pages/SettingsPage.tsx';
 import { SetupSyllabusPage } from './pages/SetupSyllabusPage.tsx';
 import { SyllabusPage } from './pages/SyllabusPage.tsx';
+import { hideNativeSplash, registerAndroidBackHandler } from './utils/native.ts';
 
 export function App() {
   const [authChecked, setAuthChecked] = useState(false);
@@ -58,6 +59,125 @@ export function App() {
   const [planExamDates, setPlanExamDates] = useState<Record<number, string>>({});
   const [planPrioritizedIds, setPlanPrioritizedIds] = useState<number[]>([]);
   const [confirmReplacePlan, setConfirmReplacePlan] = useState(false);
+  const [appStatus, setAppStatus] = useState<'checking' | 'online' | 'offline' | 'server_unavailable'>(
+    typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'checking',
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    let intervalId: number | null = null;
+
+    async function runHealthCheck(retryOnFail = true) {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        if (!cancelled) setAppStatus('offline');
+        return;
+      }
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 5000);
+      try {
+        await api.checkHealth(controller.signal);
+        if (!cancelled) setAppStatus('online');
+      } catch {
+        if (retryOnFail && !cancelled && (typeof navigator === 'undefined' || navigator.onLine)) {
+          window.clearTimeout(timeoutId);
+          await new Promise((r) => window.setTimeout(r, 1200));
+          if (!cancelled) await runHealthCheck(false);
+          return;
+        }
+        if (!cancelled) {
+          setAppStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'server_unavailable');
+        }
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    }
+
+    function startPolling() {
+      if (intervalId !== null) return;
+      intervalId = window.setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          void runHealthCheck();
+        }
+      }, 30000);
+    }
+
+    function stopPolling() {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    }
+
+    function handleVisibilityChange() {
+      if (document.visibilityState === 'visible') {
+        void runHealthCheck();
+        startPolling();
+      } else {
+        stopPolling();
+      }
+    }
+
+    function handleOnline() {
+      void runHealthCheck();
+    }
+
+    function handleOffline() {
+      if (!cancelled) setAppStatus('offline');
+    }
+
+    if (document.visibilityState === 'visible') {
+      void runHealthCheck();
+      startPolling();
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      cancelled = true;
+      stopPolling();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authChecked) {
+      void hideNativeSplash();
+    }
+  }, [authChecked]);
+
+  useEffect(() => {
+    let cleanup: () => void = () => {};
+    void registerAndroidBackHandler(() => {
+      if (replanPreview) {
+        setReplanPreview(null);
+        return true;
+      }
+      if (generatePlanOpen) {
+        setGeneratePlanOpen(false);
+        return true;
+      }
+      if (showSyllabusSetup) {
+        setShowSyllabusSetup(false);
+        return true;
+      }
+      if (activePage === 'chapter') {
+        setActivePage('syllabus');
+        return true;
+      }
+      if (activePage !== 'dashboard') {
+        setActivePage('dashboard');
+        return true;
+      }
+      return false;
+    }).then((fn) => {
+      cleanup = fn;
+    });
+    return () => cleanup();
+  }, [replanPreview, generatePlanOpen, showSyllabusSetup, activePage]);
 
   const refreshWorkspace = useCallback(async (showLoader = false) => {
     if (showLoader) setLoading(true);
@@ -71,7 +191,7 @@ export function App() {
         api.getProgress(),
       ]);
 
-      if (subs.length === 0 && snapKey) {
+      if ((subs.length === 0 || pl.allocations.length === 0 || prog.total_chapters === 0) && snapKey) {
         try {
           const rawSnap = localStorage.getItem(snapKey);
           if (rawSnap) {
@@ -79,6 +199,14 @@ export function App() {
               default_daily_minutes?: number;
               overrides?: Array<{ date: string; minutes: number }>;
               subjects?: Subject[];
+              allocations?: Array<{
+                subject_name: string;
+                chapter_title: string;
+                date: string;
+                minutes: number;
+                completed: boolean;
+              }>;
+              revision_days?: Array<{ date: string; subject: string; note: string }>;
               profile?: {
                 name?: string;
                 university?: string;
@@ -94,11 +222,18 @@ export function App() {
                 minutes: number;
               }>;
             };
-            if (Array.isArray(snap.subjects) && snap.subjects.length > 0) {
+            const snapHasWork =
+              Array.isArray(snap.subjects) &&
+              snap.subjects.length > 0 &&
+              (subs.length === 0 || (Array.isArray(snap.allocations) && snap.allocations.length > 0 && pl.allocations.length === 0));
+            if (snapHasWork) {
               const restored = await api.restoreWorkspace({
+                today: localTodayIso(),
                 default_daily_minutes: snap.default_daily_minutes ?? 180,
                 overrides: snap.overrides ?? [],
-                subjects: snap.subjects,
+                subjects: snap.subjects!,
+                allocations: snap.allocations ?? [],
+                revision_days: snap.revision_days ?? [],
                 recent_sessions: snap.recent_sessions ?? [],
                 profile: snap.profile,
               });
@@ -106,6 +241,7 @@ export function App() {
                 subs = restored.subjects;
                 avail = restored.availability;
                 pl = restored.plan;
+                if (restored.progress) prog = restored.progress;
                 if (
                   restored.user &&
                   (restored.user.university !== user?.university ||
@@ -115,7 +251,7 @@ export function App() {
                 ) {
                   setUser(restored.user);
                 }
-              } else {
+              } else if (snap.subjects) {
                 subs = snap.subjects;
               }
             }
@@ -133,6 +269,14 @@ export function App() {
               default_daily_minutes: avail.default_daily_minutes,
               overrides: avail.overrides,
               subjects: subs,
+              allocations: pl.allocations.map((a) => ({
+                subject_name: a.subject_name,
+                chapter_title: a.chapter_title,
+                date: a.date,
+                minutes: a.minutes,
+                completed: a.completed,
+              })),
+              revision_days: pl.revision_days ?? [],
               profile: user
                 ? {
                     name: user.name,
@@ -231,7 +375,10 @@ export function App() {
 
   function initPlanModalState(fromDate?: string) {
     setGeneratePlanFromDate(fromDate);
-    setSelectedSubjectIds(subjects.map((s) => s.id));
+    const schedulableIds = subjects
+      .filter((s) => s.chapters.some((c) => c.status !== 'completed' && c.remaining_minutes > 0))
+      .map((s) => s.id);
+    setSelectedSubjectIds(schedulableIds);
     const initialDates: Record<number, string> = {};
     for (const s of subjects) {
       initialDates[s.id] = s.exam_date || '';
@@ -252,10 +399,6 @@ export function App() {
 
   async function handleCreatePlanClick() {
     if (selectedSubjectIds.length === 0) return;
-    if (plan && plan.allocations.length > 0 && !confirmReplacePlan) {
-      setConfirmReplacePlan(true);
-      return;
-    }
     setError(null);
     const today = localTodayIso();
     for (const sid of selectedSubjectIds) {
@@ -267,32 +410,22 @@ export function App() {
     }
     const preview = await runAction(
       () =>
-        api.previewPlan(generatePlanFromDate, selectedSubjectIds, {
+        api.aiPreviewPlan(generatePlanFromDate, selectedSubjectIds, {
           exam_dates: planExamDates,
           prioritized_chapter_ids: planPrioritizedIds,
         }),
       false,
     );
     if (!preview) return;
-    if ((preview.shortage_minutes ?? 0) > 0) {
+    if (preview.proposed_allocations.length === 0 && (preview.shortage_minutes ?? 0) === 0) {
       setGeneratePlanOpen(false);
       setConfirmReplacePlan(false);
-      setReplanPreview(preview);
+      setError('Selected subjects have no remaining incomplete chapters to schedule.');
       return;
     }
-    const res = await runAction(
-      () =>
-        api.commitPlan(generatePlanFromDate, selectedSubjectIds, {
-          exam_dates: planExamDates,
-          prioritized_chapter_ids: planPrioritizedIds,
-        }),
-      true,
-    );
     setGeneratePlanOpen(false);
     setConfirmReplacePlan(false);
-    if (res && res.plan.allocations.length === 0) {
-      setError('Selected subjects have no remaining incomplete chapters to schedule.');
-    }
+    setReplanPreview(preview);
   }
 
   async function handleCommitReplan() {
@@ -300,16 +433,53 @@ export function App() {
     setCommittingReplan(true);
     setError(null);
     try {
-      await api.commitPlan(
+      const revisionDaysToSave =
+        replanPreview.ai_revision_days && replanPreview.ai_revision_days.length > 0
+          ? replanPreview.ai_revision_days
+          : (replanPreview.revision_buffers ?? []).map((rb) => ({
+              date: rb.start_date,
+              subject: rb.subject_name,
+              note: `Revision (${rb.revision_days}d)`,
+            }));
+
+      const res = await api.commitPlan(
         replanPreview.from_date,
         selectedSubjectIds.length > 0 ? selectedSubjectIds : undefined,
         {
           exam_dates: planExamDates,
           prioritized_chapter_ids: planPrioritizedIds,
+          ...(replanPreview.planner_mode === 'ai'
+            ? { proposed_allocations: replanPreview.proposed_allocations }
+            : {}),
+          revision_days: revisionDaysToSave,
         },
       );
+      setPlan(res.plan);
+      if (res.progress) setProgress(res.progress);
+      if (user) {
+        try {
+          const snapKey = `studyquest_ws_v1_${user.email.toLowerCase()}`;
+          const rawSnap = localStorage.getItem(snapKey);
+          const prevSnap = rawSnap ? (JSON.parse(rawSnap) as Record<string, unknown>) : {};
+          localStorage.setItem(
+            snapKey,
+            JSON.stringify({
+              ...prevSnap,
+              allocations: res.plan.allocations.map((a) => ({
+                subject_name: a.subject_name,
+                chapter_title: a.chapter_title,
+                date: a.date,
+                minutes: a.minutes,
+                completed: a.completed,
+              })),
+              revision_days: res.plan.revision_days ?? [],
+            }),
+          );
+        } catch {
+          // ignore storage errors
+        }
+      }
       setReplanPreview(null);
-      await refreshWorkspace(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save plan.');
     } finally {
@@ -391,6 +561,20 @@ export function App() {
       />
 
       <main className="main-content" id="main-content">
+        {appStatus === 'offline' && (
+          <div className="banner banner-warning" role="status">
+            <div>
+              <strong>You&apos;re offline.</strong> Changes require an internet connection to sync with your account.
+            </div>
+          </div>
+        )}
+        {appStatus === 'server_unavailable' && (
+          <div className="banner banner-warning" role="status">
+            <div>
+              <strong>Server unavailable.</strong> Your device is online, but StudyQuest&apos;s server could not be reached.
+            </div>
+          </div>
+        )}
         {verifyMsg && <div className="banner banner-success">{verifyMsg}</div>}
 
         {user.auth_provider === 'password' && !user.email_verified && (
@@ -522,6 +706,7 @@ export function App() {
               <SettingsPage
                 user={user}
                 availability={availability}
+                appStatus={appStatus}
                 onUpdateProfile={async (input) => {
                   setBusy(true);
                   setError(null);
@@ -569,6 +754,23 @@ export function App() {
         committing={committingReplan}
         dailyLimitMinutes={availability.default_daily_minutes}
         prioritizedChapterIds={planPrioritizedIds}
+        onRegenerate={async () => {
+          if (!replanPreview) return;
+          setCommittingReplan(true);
+          setError(null);
+          try {
+            const next = await api.aiPreviewPlan(
+              replanPreview.from_date,
+              selectedSubjectIds.length > 0 ? selectedSubjectIds : undefined,
+              { exam_dates: planExamDates, prioritized_chapter_ids: planPrioritizedIds },
+            );
+            setReplanPreview(next);
+          } catch (err) {
+            setError(err instanceof Error ? err.message : 'Could not regenerate AI plan.');
+          } finally {
+            setCommittingReplan(false);
+          }
+        }}
         onApplyDailyLimit={async (newMinutes) => {
           setCommittingReplan(true);
           try {
@@ -685,9 +887,25 @@ export function App() {
                     </span>
                   </label>
                   <div className="stack" style={{ gap: 8 }}>
+                    {selectedSubjectIds.length > 0 &&
+                      subjects
+                        .filter((s) => selectedSubjectIds.includes(s.id))
+                        .reduce(
+                          (sum, s) =>
+                            sum + s.chapters.filter((c) => c.status !== 'completed' && c.remaining_minutes > 0).length,
+                          0,
+                        ) === 0 && (
+                        <div className="banner banner-warning" style={{ margin: 0 }}>
+                          <div>
+                            Selected subjects have no remaining incomplete topics to schedule. Add topics in Syllabus or pick another subject.
+                          </div>
+                        </div>
+                      )}
                     {subjects.map((sub) => {
                       const checked = selectedSubjectIds.includes(sub.id);
-                      const incompleteCount = sub.chapters.filter((c) => c.status !== 'completed').length;
+                      const incompleteCount = sub.chapters.filter(
+                        (c) => c.status !== 'completed' && c.remaining_minutes > 0,
+                      ).length;
                       return (
                         <label
                           key={sub.id}
@@ -819,10 +1037,20 @@ export function App() {
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
-                    disabled={busy || selectedSubjectIds.length === 0}
+                    disabled={
+                      busy ||
+                      selectedSubjectIds.length === 0 ||
+                      subjects
+                        .filter((s) => selectedSubjectIds.includes(s.id))
+                        .reduce(
+                          (sum, s) =>
+                            sum + s.chapters.filter((c) => c.status !== 'completed' && c.remaining_minutes > 0).length,
+                          0,
+                        ) === 0
+                    }
                     onClick={() => void handleCreatePlanClick()}
                   >
-                    {busy ? 'Creating…' : 'Create Plan'}
+                    {busy ? 'Generating AI Plan…' : 'Generate Plan'}
                   </button>
                 </>
               )}

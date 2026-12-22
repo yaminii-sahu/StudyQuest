@@ -89,7 +89,20 @@ class Settings:
 
         raw_origins = os.getenv(
             "STUDYQUEST_CORS_ORIGINS",
-            "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3005,http://127.0.0.1:3005",
+            ",".join(
+                [
+                    "http://localhost:5173",
+                    "http://127.0.0.1:5173",
+                    "http://localhost:3005",
+                    "http://127.0.0.1:3005",
+                    "http://localhost",
+                    "https://localhost",
+                    "capacitor://localhost",
+                    "tauri://localhost",
+                    "http://tauri.localhost",
+                    "https://tauri.localhost",
+                ]
+            ),
         )
         self.cors_origins: list[str] = [
             o.strip() for o in raw_origins.split(",") if o.strip()

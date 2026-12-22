@@ -191,7 +191,7 @@ export function ChapterPage({
       {aiStatus && !aiStatus.available && (
         <div className="banner banner-warning" role="status">
           <div>
-            <strong>Local Ollama Model Unavailable:</strong> {aiStatus.message}
+            <strong>AI Assistant Unavailable:</strong> Please try again later.
           </div>
         </div>
       )}
@@ -228,7 +228,7 @@ export function ChapterPage({
             <div>
               <h2 className="card-title-row">
                 <SparkleStar size={16} />
-                <span>Doubt Assistant ({aiStatus?.configured_model ?? 'Ollama Qwen'})</span>
+                <span>Doubt Assistant</span>
               </h2>
               <p className="card-subtitle">Explains concepts using this chapter&apos;s syllabus context and cites the source passage.</p>
             </div>

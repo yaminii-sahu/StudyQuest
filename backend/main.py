@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -56,8 +57,10 @@ try:
         check_ollama_status,
         generate_chapter_quiz,
         generate_exam_notes,
+        generate_study_plan_with_ai,
         parse_syllabus_image_with_ai,
         parse_syllabus_pages_with_ai,
+        validate_ai_study_plan,
     )
     from backend.sample_data import load_sample_data_for_user
     from backend.scheduler import (
@@ -107,8 +110,10 @@ except ModuleNotFoundError:
         check_ollama_status,
         generate_chapter_quiz,
         generate_exam_notes,
+        generate_study_plan_with_ai,
         parse_syllabus_image_with_ai,
         parse_syllabus_pages_with_ai,
+        validate_ai_study_plan,
     )
     from sample_data import load_sample_data_for_user
     from scheduler import (
@@ -274,11 +279,14 @@ class WorkspaceRestoreSession(BaseModel):
 
 
 class WorkspaceRestoreBody(BaseModel):
+    today: str | None = None
     default_daily_minutes: int = Field(default=180, ge=0, le=1440)
     overrides: list[dict[str, Any]] = Field(default_factory=list)
     subjects: list[dict[str, Any]] = Field(default_factory=list)
     recent_sessions: list[WorkspaceRestoreSession] = Field(default_factory=list)
     profile: dict[str, Any] | None = None
+    allocations: list[dict[str, Any]] | None = None
+    revision_days: list[dict[str, str]] | None = None
 
 
 class ChapterCreateBody(BaseModel):
@@ -317,6 +325,8 @@ class PlanActionBody(BaseModel):
     subject_ids: list[int] | None = None
     prioritized_chapter_ids: list[int] | None = None
     exam_dates: dict[int, str] | None = None
+    proposed_allocations: list[dict[str, Any]] | None = None
+    revision_days: list[dict[str, str]] | None = None
 
 
 class AllocationPatchBody(BaseModel):
@@ -547,13 +557,24 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "DELETE FROM allocations WHERE user_id = ? AND date >= ? AND completed = 0",
             (uid, from_date),
         )
-        for a in preview["proposed_allocations"]:
+        for pos, a in enumerate(preview["proposed_allocations"]):
             if int(a["chapter_id"]) in completed_today_or_future:
                 continue
             conn.execute(
-                "INSERT INTO allocations (user_id, chapter_id, date, minutes, completed) VALUES (?, ?, ?, ?, 0)",
-                (uid, a["chapter_id"], a["date"], a["minutes"]),
+                "INSERT INTO allocations (user_id, chapter_id, date, minutes, completed, sort_order) VALUES (?, ?, ?, ?, 0, ?)",
+                (uid, a["chapter_id"], a["date"], a["minutes"], pos),
             )
+        conn.execute("DELETE FROM plan_revision_days WHERE user_id = ?", (uid,))
+        for rb in preview.get("revision_buffers") or []:
+            start_d = str(rb["start_date"])
+            end_d = str(rb["end_date"])
+            cur_d = start_d
+            while cur_d <= end_d:
+                conn.execute(
+                    "INSERT INTO plan_revision_days (user_id, date, subject_name, note) VALUES (?, ?, ?, ?)",
+                    (uid, cur_d, str(rb["subject_name"]), "Revision"),
+                )
+                cur_d = add_days_iso(cur_d, 1)
         return preview
 
     def _build_plan_response(conn: sqlite3.Connection, user: dict[str, Any], active_today: str) -> dict[str, Any]:
@@ -570,7 +591,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             JOIN chapters c ON c.id = a.chapter_id
             JOIN subjects s ON s.id = c.subject_id
             WHERE a.user_id = ?
-            ORDER BY a.date ASC, s.exam_date ASC, c.difficulty DESC, c.id ASC
+            ORDER BY a.date ASC, a.sort_order ASC, a.id ASC
             """,
             (uid,),
         ).fetchall()
@@ -678,11 +699,20 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 if rem > sched:
                     shortage_minutes += rem - sched
 
+        rev_rows = conn.execute(
+            "SELECT date, subject_name, note FROM plan_revision_days WHERE user_id = ? ORDER BY date ASC, id ASC",
+            (uid,),
+        ).fetchall()
+
         return {
             "today": active_today,
             "default_daily_minutes": default_limit,
             "overrides": [{"date": d, "minutes": m} for d, m in avail_map.items()],
             "allocations": allocations,
+            "revision_days": [
+                {"date": str(r["date"]), "subject": str(r["subject_name"]), "note": str(r["note"])}
+                for r in rev_rows
+            ],
             "days": days,
             "backlog": backlog,
             "shortage_minutes": shortage_minutes,
@@ -765,8 +795,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # --- Health & AI Status ---
 
     @app.get("/api/health")
-    def health():
-        return {"status": "ok", "today": local_today_iso()}
+    def health(conn: sqlite3.Connection = Depends(db_dep)):
+        try:
+            conn.execute("SELECT 1").fetchone()
+            return {"status": "ok", "database": "ok", "today": local_today_iso()}
+        except Exception:
+            return JSONResponse(
+                status_code=503,
+                content={"status": "error", "database": "unavailable"},
+            )
 
     @app.get("/api/ai/status")
     def ai_status():
@@ -945,6 +982,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         ).fetchone()
         return {
             "user": serialize_user_row(user_row),
+            "session_token": token,
             "verification": {
                 "sent": True,
                 "mode": email_info["mode"],
@@ -1119,7 +1157,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             raise HTTPException(status_code=401, detail="Account not found.")
         token, _ = create_session(conn, user_id)
         set_session_cookie(response, token)
-        return {"user": serialize_user_row(user_row)}
+        return {"user": serialize_user_row(user_row), "session_token": token}
 
     @app.post("/api/auth/firebase")
     def firebase_auth(
@@ -1192,7 +1230,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
         ).fetchone()
         token, _ = create_session(conn, user_id)
         set_session_cookie(response, token)
-        return {"user": serialize_user_row(user_row)}
+        return {"user": serialize_user_row(user_row), "session_token": token}
 
     @app.post("/api/auth/signout")
     def signout(request: Request, response: Response, conn: sqlite3.Connection = Depends(db_dep)):
@@ -1240,14 +1278,18 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     updated_user = dict(user)
                     updated_user["default_daily_minutes"] = next_daily
                     _rebuild_future_allocations(conn, updated_user, active_today, list(scheduled_ids))
+        refreshed_token = None
         if settings.is_vercel:
-            token, _ = create_session(conn, uid)
-            set_session_cookie(response, token)
+            refreshed_token, _ = create_session(conn, uid)
+            set_session_cookie(response, refreshed_token)
         row = conn.execute(
             "SELECT id, name, email, auth_provider, email_verified, university, course, semester, default_daily_minutes, created_at FROM users WHERE id = ?",
             (uid,),
         ).fetchone()
-        return {"user": serialize_user_row(row)}
+        return {
+            "user": serialize_user_row(row),
+            **({"session_token": refreshed_token} if refreshed_token else {}),
+        }
 
     # --- Subjects & Syllabus ---
 
@@ -1994,6 +2036,169 @@ def create_app(db_path: str | None = None) -> FastAPI:
         active_today = _validate_iso_date(today) if today else local_today_iso()
         return _build_plan_response(conn, user, active_today)
 
+    _AI_PLAN_REQUEST_TIMES: dict[int, list[float]] = {}
+
+    def _check_ai_plan_rate_limit(uid: int) -> None:
+        now = time.monotonic()
+        recent = [t for t in _AI_PLAN_REQUEST_TIMES.get(uid, []) if now - t < 60.0]
+        if len(recent) >= 5:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many AI plan requests. Please wait a minute before regenerating.",
+            )
+        recent.append(now)
+        _AI_PLAN_REQUEST_TIMES[uid] = recent
+
+    @app.post("/api/plan/ai-preview")
+    def ai_preview_plan(
+        body: PlanActionBody,
+        today: str | None = Query(default=None),
+        user: dict[str, Any] = Depends(user_dep),
+        conn: sqlite3.Connection = Depends(db_dep),
+    ):
+        uid = int(user["id"])
+        _check_ai_plan_rate_limit(uid)
+        active_today = _validate_iso_date(today) if today else local_today_iso()
+        from_date = _validate_iso_date(body.from_date) if body.from_date else active_today
+
+        default_limit = _get_effective_daily_limit(conn, user)
+        avail_map = _get_availability_map(conn, uid)
+        ch_rows = conn.execute(
+            """
+            SELECT c.id, c.subject_id, c.title, s.name AS subject_name, s.exam_date,
+                   c.remaining_minutes, c.difficulty, c.status
+            FROM chapters c
+            JOIN subjects s ON s.id = c.subject_id
+            WHERE c.user_id = ?
+            ORDER BY c.unit_id ASC, c.id ASC
+            """,
+            (uid,),
+        ).fetchall()
+        chapters_list = [dict(r) for r in ch_rows]
+        if body.subject_ids is not None:
+            allowed = set(body.subject_ids)
+            chapters_list = [c for c in chapters_list if int(c["subject_id"]) in allowed]
+        if body.exam_dates:
+            for sid, ex_val in body.exam_dates.items():
+                _validate_exam_date_not_past(ex_val, active_today)
+            for c in chapters_list:
+                sid = int(c["subject_id"])
+                if sid in body.exam_dates:
+                    c["exam_date"] = body.exam_dates[sid].strip()
+
+        current_backlog = _build_plan_response(conn, user, active_today)["backlog"]
+        try:
+            ai_res = generate_study_plan_with_ai(
+                from_date=from_date,
+                default_daily_minutes=default_limit,
+                availability_by_date=avail_map,
+                chapters=chapters_list,
+                backlog=current_backlog,
+                exclude_exam_day=body.exclude_exam_day,
+            )
+            scheduled_by_ch: dict[int, int] = {}
+            used_by_date: dict[str, int] = {}
+            for a in ai_res["allocations"]:
+                cid = int(a["chapter_id"])
+                scheduled_by_ch[cid] = scheduled_by_ch.get(cid, 0) + int(a["minutes"])
+                used_by_date[a["date"]] = used_by_date.get(a["date"], 0) + int(a["minutes"])
+
+            ai_backlog: list[dict[str, Any]] = []
+            for c in chapters_list:
+                if c.get("status") == "completed" or int(c.get("remaining_minutes", 0)) <= 0:
+                    continue
+                rem = int(c["remaining_minutes"]) - scheduled_by_ch.get(int(c["id"]), 0)
+                if rem > 0:
+                    ex_str = str(c.get("exam_date") or "").strip()
+                    ai_backlog.append(
+                        {
+                            "chapter_id": int(c["id"]),
+                            "subject_id": int(c["subject_id"]),
+                            "chapter_title": str(c["title"]),
+                            "subject_name": str(c["subject_name"]),
+                            "exam_date": ex_str,
+                            "difficulty": int(c["difficulty"]),
+                            "unscheduled_minutes": rem,
+                            "reason": "insufficient_capacity",
+                            "message": f'{rem} min of "{c["title"]}" ({c["subject_name"]}) could not fit.',
+                        }
+                    )
+
+            shortage_minutes = sum(int(b["unscheduled_minutes"]) for b in ai_backlog)
+            past_count = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM allocations WHERE user_id = ? AND date < ?",
+                (uid, from_date),
+            ).fetchone()["cnt"]
+            before_rows = conn.execute(
+                """
+                SELECT a.chapter_id, c.title AS chapter_title, s.name AS subject_name, a.date, a.minutes
+                FROM allocations a
+                JOIN chapters c ON c.id = a.chapter_id
+                JOIN subjects s ON s.id = c.subject_id
+                WHERE a.user_id = ? AND a.date >= ?
+                """,
+                (uid, from_date),
+            ).fetchall()
+            summary = build_replan_summary(
+                from_date=from_date,
+                unchanged_past_count=int(past_count),
+                before_future=[dict(r) for r in before_rows],
+                after_future=ai_res["allocations"],
+                backlog=ai_backlog,
+            )
+            min_end = add_days_iso(from_date, 6)
+            max_alloc = max((a["date"] for a in ai_res["allocations"]), default=min_end)
+            end_date = max(min_end, max_alloc)
+            span = min(max(diff_days_iso(from_date, end_date), 0), 120)
+            days = []
+            for i in range(span + 1):
+                d = add_days_iso(from_date, i)
+                cap = avail_map.get(d, default_limit)
+                alloc = used_by_date.get(d, 0)
+                days.append(
+                    {
+                        "date": d,
+                        "capacity": cap,
+                        "allocated": alloc,
+                        "remaining_capacity": max(0, cap - alloc),
+                        "is_past": False,
+                    }
+                )
+            warnings = []
+            if shortage_minutes > 0:
+                hrs = round(shortage_minutes / 60, 1)
+                warnings.append(
+                    f"Not enough time before exam: short by {hrs} hr(s) ({shortage_minutes} min)."
+                )
+            return {
+                "from_date": from_date,
+                "planner_mode": "ai",
+                "planner_notice": "Generated with AI (ordered basics to advanced, prioritized by exam date).",
+                "proposed_allocations": ai_res["allocations"],
+                "ai_revision_days": ai_res["revision_days"],
+                "backlog": ai_backlog,
+                "shortage_minutes": shortage_minutes,
+                "revision_buffers": [],
+                "warnings": warnings,
+                "days": days,
+                "summary": summary,
+            }
+        except (OllamaUnavailableError, ValueError) as exc:
+            fallback = _build_plan_preview(
+                conn,
+                user,
+                from_date,
+                body.exclude_exam_day,
+                subject_ids=body.subject_ids,
+                prioritized_chapter_ids=body.prioritized_chapter_ids,
+                exam_dates_override=body.exam_dates,
+            )
+            fallback["planner_mode"] = "fallback"
+            fallback["planner_notice"] = (
+                f"AI planner could not be used ({exc}). Generated using the standard planner instead."
+            )
+            return fallback
+
     @app.post("/api/plan/preview")
     def preview_plan(
         body: PlanActionBody,
@@ -2003,7 +2208,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     ):
         active_today = _validate_iso_date(today) if today else local_today_iso()
         from_date = _validate_iso_date(body.from_date) if body.from_date else active_today
-        return _build_plan_preview(
+        res = _build_plan_preview(
             conn,
             user,
             from_date,
@@ -2012,6 +2217,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
             prioritized_chapter_ids=body.prioritized_chapter_ids,
             exam_dates_override=body.exam_dates,
         )
+        res["planner_mode"] = "fallback"
+        return res
 
     @app.post("/api/plan/commit")
     def commit_plan(
@@ -2031,14 +2238,84 @@ def create_app(db_path: str | None = None) -> FastAPI:
                         "UPDATE subjects SET exam_date = ? WHERE id = ? AND user_id = ?",
                         (cleaned_exam, int(sid), uid),
                     )
-            preview = _rebuild_future_allocations(
-                conn,
-                user,
-                from_date,
-                body.subject_ids,
-                body.exclude_exam_day,
-                prioritized_chapter_ids=body.prioritized_chapter_ids,
-            )
+            if body.proposed_allocations is not None:
+                default_limit = _get_effective_daily_limit(conn, user)
+                avail_map = _get_availability_map(conn, uid)
+                ch_rows = conn.execute(
+                    """
+                    SELECT c.id, c.subject_id, c.title, s.name AS subject_name, s.exam_date,
+                           c.remaining_minutes, c.difficulty, c.status
+                    FROM chapters c
+                    JOIN subjects s ON s.id = c.subject_id
+                    WHERE c.user_id = ?
+                    """,
+                    (uid,),
+                ).fetchall()
+                chapters_list = [dict(r) for r in ch_rows]
+                if body.subject_ids is not None:
+                    allowed = set(body.subject_ids)
+                    chapters_list = [c for c in chapters_list if int(c["subject_id"]) in allowed]
+                chapters_by_id = {
+                    int(c["id"]): c
+                    for c in chapters_list
+                    if c.get("status") != "completed" and int(c.get("remaining_minutes", 0)) > 0
+                }
+                try:
+                    validated = validate_ai_study_plan(
+                        {
+                            "allocations": body.proposed_allocations,
+                            "revision_days": body.revision_days or [],
+                        },
+                        from_date=from_date,
+                        default_daily_minutes=default_limit,
+                        availability_by_date=avail_map,
+                        chapters_by_id=chapters_by_id,
+                        exclude_exam_day=body.exclude_exam_day,
+                        enforce_no_gaps=False,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+                completed_today_or_future = {
+                    int(r["chapter_id"])
+                    for r in conn.execute(
+                        "SELECT chapter_id FROM allocations WHERE user_id = ? AND date >= ? AND completed = 1",
+                        (uid, from_date),
+                    ).fetchall()
+                }
+                conn.execute(
+                    "DELETE FROM allocations WHERE user_id = ? AND date >= ? AND completed = 0",
+                    (uid, from_date),
+                )
+                for pos, a in enumerate(validated["allocations"]):
+                    if int(a["chapter_id"]) in completed_today_or_future:
+                        continue
+                    conn.execute(
+                        "INSERT INTO allocations (user_id, chapter_id, date, minutes, completed, sort_order) VALUES (?, ?, ?, ?, 0, ?)",
+                        (uid, a["chapter_id"], a["date"], a["minutes"], pos),
+                    )
+                conn.execute("DELETE FROM plan_revision_days WHERE user_id = ?", (uid,))
+                for rd in validated.get("revision_days") or []:
+                    conn.execute(
+                        "INSERT INTO plan_revision_days (user_id, date, subject_name, note) VALUES (?, ?, ?, ?)",
+                        (uid, rd["date"], rd["subject"], rd["note"]),
+                    )
+                preview = {
+                    "summary": {},
+                    "backlog": [],
+                    "shortage_minutes": 0,
+                    "revision_buffers": [],
+                    "warnings": [],
+                }
+            else:
+                preview = _rebuild_future_allocations(
+                    conn,
+                    user,
+                    from_date,
+                    body.subject_ids,
+                    body.exclude_exam_day,
+                    prioritized_chapter_ids=body.prioritized_chapter_ids,
+                )
         return {
             "committed": True,
             "from_date": from_date,
@@ -2048,6 +2325,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "revision_buffers": preview.get("revision_buffers", []),
             "warnings": preview["warnings"],
             "plan": _build_plan_response(conn, user, active_today),
+            "progress": get_progress(today=active_today, user=user, conn=conn),
         }
 
     @app.patch("/api/allocations/{allocation_id}")
@@ -2715,32 +2993,33 @@ def create_app(db_path: str | None = None) -> FastAPI:
                             "INSERT INTO study_sessions (user_id, chapter_id, started_at, ended_at, minutes) VALUES (?, ?, ?, ?, ?)",
                             (uid, cid, sess.started_at, sess.ended_at, sess.minutes),
                         )
-                active_today = local_today_iso()
-                ch_rows = conn.execute(
-                    """
-                    SELECT c.id, c.subject_id, c.title, s.name AS subject_name, s.exam_date,
-                           c.remaining_minutes, c.difficulty, c.status
-                    FROM chapters c
-                    JOIN subjects s ON s.id = c.subject_id
-                    WHERE c.user_id = ?
-                    """,
-                    (uid,),
-                ).fetchall()
-                sched = generate_schedule(
-                    from_date=active_today,
-                    default_daily_minutes=body.default_daily_minutes,
-                    availability_by_date=_get_availability_map(conn, uid),
-                    chapters=[dict(r) for r in ch_rows],
-                )
-                conn.execute(
-                    "DELETE FROM allocations WHERE user_id = ? AND date >= ?",
-                    (uid, active_today),
-                )
-                for a in sched["allocations"]:
-                    conn.execute(
-                        "INSERT INTO allocations (user_id, chapter_id, date, minutes, completed) VALUES (?, ?, ?, ?, 0)",
-                        (uid, a["chapter_id"], a["date"], a["minutes"]),
-                    )
+                active_today = _validate_iso_date(body.today) if body.today else local_today_iso()
+                # Restore exact saved allocations & revision days without regenerating the plan
+                if body.allocations:
+                    for pos, a in enumerate(body.allocations):
+                        cid = chapter_lookup.get((str(a.get("subject_name", "")), str(a.get("chapter_title", ""))))
+                        if cid is not None and a.get("date") and a.get("minutes"):
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO allocations (user_id, chapter_id, date, minutes, completed, sort_order)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    uid,
+                                    cid,
+                                    str(a["date"]),
+                                    max(1, int(a["minutes"])),
+                                    1 if a.get("completed") else 0,
+                                    pos,
+                                ),
+                            )
+                if body.revision_days:
+                    for rd in body.revision_days:
+                        if rd.get("date") and rd.get("subject"):
+                            conn.execute(
+                                "INSERT INTO plan_revision_days (user_id, date, subject_name, note) VALUES (?, ?, ?, ?)",
+                                (uid, str(rd["date"]), str(rd["subject"]), str(rd.get("note") or "Revision")),
+                            )
 
         if body.profile:
             p = body.profile
@@ -2779,13 +3058,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "default_daily_minutes": _get_effective_daily_limit(conn, user),
             "overrides": [{"date": d, "minutes": m} for d, m in avail_map.items()],
         }
-        restored_plan = _build_plan_response(conn, user, local_today_iso())
+        active_today = _validate_iso_date(body.today) if body.today else local_today_iso()
+        restored_plan = _build_plan_response(conn, user, active_today)
+        restored_progress = get_progress(today=active_today, user=user, conn=conn)
         return {
             "restored": was_restored,
             "user": user,
             "subjects": restored_subjects,
             "availability": restored_avail,
             "plan": restored_plan,
+            "progress": restored_progress,
         }
 
     # --- Serve Built React Frontend ---

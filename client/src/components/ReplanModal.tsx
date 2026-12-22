@@ -9,6 +9,7 @@ interface ReplanModalProps {
   prioritizedChapterIds?: number[];
   onApplyDailyLimit?: (newMinutes: number) => Promise<void>;
   onTogglePrioritize?: (chapterId: number) => Promise<void>;
+  onRegenerate?: () => Promise<void>;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -20,6 +21,7 @@ export function ReplanModal({
   prioritizedChapterIds = [],
   onApplyDailyLimit,
   onTogglePrioritize,
+  onRegenerate,
   onConfirm,
   onCancel,
 }: ReplanModalProps) {
@@ -68,6 +70,33 @@ export function ReplanModal({
         </div>
 
         <div className="modal-body stack">
+          {preview.planner_notice && (
+            <div
+              className={`banner ${preview.planner_mode === 'fallback' ? 'banner-warning' : 'banner-info'}`}
+              style={{ marginBottom: 0 }}
+            >
+              <div>
+                <strong>{preview.planner_mode === 'ai' ? 'AI Study Plan Preview' : 'Standard Planner Fallback'}</strong>
+                <div style={{ marginTop: 2, fontSize: 13 }}>{preview.planner_notice}</div>
+              </div>
+            </div>
+          )}
+
+          {preview.ai_revision_days && preview.ai_revision_days.length > 0 && (
+            <div className="banner banner-info" style={{ marginBottom: 0 }}>
+              <div>
+                <strong>Suggested revision days</strong>
+                <div style={{ marginTop: 4, fontSize: 13 }}>
+                  {preview.ai_revision_days.map((rd, i) => (
+                    <div key={`${rd.date}-${rd.subject}-${i}`}>
+                      {formatShortDate(rd.date)} — {rd.subject}: {rd.note}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
           {shortageMinutes > 0 && (
             <div className="banner banner-warning" style={{ marginBottom: 0 }}>
               <div style={{ width: '100%' }}>
@@ -249,8 +278,13 @@ export function ReplanModal({
           <button type="button" className="btn btn-secondary" disabled={committing} onClick={onCancel}>
             Cancel
           </button>
+          {onRegenerate && (
+            <button type="button" className="btn btn-secondary" disabled={committing} onClick={() => void onRegenerate()}>
+              {committing ? 'Working…' : 'Regenerate'}
+            </button>
+          )}
           <button type="button" className="btn btn-primary" disabled={committing} onClick={onConfirm}>
-            {committing ? 'Saving…' : 'Confirm & Save Plan'}
+            {committing ? 'Saving…' : 'Accept'}
           </button>
         </div>
       </div>

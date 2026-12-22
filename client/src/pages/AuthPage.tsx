@@ -266,12 +266,10 @@ export function AuthPage({
         }}
       >
         <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 24 }}>
-            <CompassLogo size={46} />
-            <div>
-              <div style={{ fontSize: 24, fontWeight: 800, color: '#fff' }}>StudyQuest</div>
-              <div style={{ fontSize: 13, color: 'var(--sage)' }}>Plan. Study. Achieve.</div>
-            </div>
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: 8, marginBottom: 24 }}>
+            <CompassLogo size={56} />
+            <div style={{ fontSize: 24, fontWeight: 800, color: '#fff' }}>StudyQuest</div>
+            <div style={{ fontSize: 13, color: 'var(--sage)' }}>Plan. Study. Achieve.</div>
           </div>
           <h1 style={{ fontSize: 30, lineHeight: 1.2, margin: '0 0 12px', color: '#fff' }}>
             Your calm, exam-ready study workspace.

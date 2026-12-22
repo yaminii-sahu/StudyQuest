@@ -175,6 +175,7 @@ export interface PlanResponse {
   default_daily_minutes: number;
   overrides: Array<{ date: string; minutes: number }>;
   allocations: Allocation[];
+  revision_days?: Array<{ date: string; subject: string; note: string }>;
   days: DaySummary[];
   backlog: BacklogItem[];
   shortage_minutes?: number;
@@ -204,6 +205,9 @@ export interface PlanPreviewResponse {
   backlog: BacklogItem[];
   shortage_minutes?: number;
   revision_buffers?: RevisionBuffer[];
+  ai_revision_days?: Array<{ date: string; subject: string; note: string }>;
+  planner_mode?: 'ai' | 'fallback';
+  planner_notice?: string;
   warnings: string[];
   days: DaySummary[];
   summary: {
@@ -326,17 +330,47 @@ export interface OllamaStatus {
   message: string;
 }
 
+const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+export const API_PREFIX = RAW_API_BASE ? `${RAW_API_BASE}/api` : '/api';
+const TOKEN_STORAGE_KEY = 'studyquest_session_token';
+
+export function getStoredSessionToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredSessionToken(token: string | null | undefined): void {
+  try {
+    if (token) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } else {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const isFormData = init?.body instanceof FormData;
-  const res = await fetch(`/api${path}`, {
+  const token = getStoredSessionToken();
+  const baseHeaders: Record<string, string> = {};
+  if (!isFormData) {
+    baseHeaders['Content-Type'] = 'application/json';
+  }
+  if (token) {
+    baseHeaders['Authorization'] = `Bearer ${token}`;
+  }
+  const res = await fetch(`${API_PREFIX}${path}`, {
     credentials: 'include',
-    headers: isFormData
-      ? init?.headers
-      : {
-          'Content-Type': 'application/json',
-          ...(init?.headers ?? {}),
-        },
     ...init,
+    headers: {
+      ...baseHeaders,
+      ...((init?.headers as Record<string, string> | undefined) ?? {}),
+    },
   });
 
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
@@ -377,7 +411,7 @@ export const api = {
   // Auth
   getAuthProviders: () => request<AuthProviders>('/auth/providers'),
   me: () => request<{ user: User }>('/auth/me'),
-  signup: (input: {
+  signup: async (input: {
     name: string;
     email: string;
     password: string;
@@ -385,11 +419,15 @@ export const api = {
     course?: string;
     semester?: string;
     load_sample?: boolean;
-  }) =>
-    request<{
+  }) => {
+    const res = await request<{
       user: User;
+      session_token?: string;
       verification: { sent: boolean; mode: string; dev_preview_url: string };
-    }>('/auth/signup', { method: 'POST', body: JSON.stringify(input) }),
+    }>('/auth/signup', { method: 'POST', body: JSON.stringify(input) });
+    if (res.session_token) setStoredSessionToken(res.session_token);
+    return res;
+  },
   signin: (input: { email: string; password: string }) =>
     request<{
       otp_required: boolean;
@@ -398,16 +436,22 @@ export const api = {
       cooldown_seconds: number;
       message: string;
     }>('/auth/signin', { method: 'POST', body: JSON.stringify(input) }),
-  firebaseAuth: (input: { id_token: string; name?: string; load_sample?: boolean }) =>
-    request<{ user: User }>('/auth/firebase', {
+  firebaseAuth: async (input: { id_token: string; name?: string; load_sample?: boolean }) => {
+    const res = await request<{ user: User; session_token?: string }>('/auth/firebase', {
       method: 'POST',
       body: JSON.stringify(input),
-    }),
-  verifySigninOtp: (input: { email: string; otp: string; challenge_token?: string }) =>
-    request<{ user: User }>('/auth/signin/verify-otp', {
+    });
+    if (res.session_token) setStoredSessionToken(res.session_token);
+    return res;
+  },
+  verifySigninOtp: async (input: { email: string; otp: string; challenge_token?: string }) => {
+    const res = await request<{ user: User; session_token?: string }>('/auth/signin/verify-otp', {
       method: 'POST',
       body: JSON.stringify(input),
-    }),
+    });
+    if (res.session_token) setStoredSessionToken(res.session_token);
+    return res;
+  },
   resendSigninOtp: (input: { email: string; password: string }) =>
     request<{
       sent: boolean;
@@ -416,7 +460,13 @@ export const api = {
       cooldown_seconds: number;
       message: string;
     }>('/auth/signin/resend-otp', { method: 'POST', body: JSON.stringify(input) }),
-  signout: () => request<{ signed_out: boolean }>('/auth/signout', { method: 'POST' }),
+  signout: async () => {
+    try {
+      return await request<{ signed_out: boolean }>('/auth/signout', { method: 'POST' });
+    } finally {
+      setStoredSessionToken(null);
+    }
+  },
   verifyEmail: (token: string) =>
     request<{ verified: boolean }>('/auth/verify-email', {
       method: 'POST',
@@ -453,13 +503,24 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     }),
-  updateProfile: (input: Partial<Pick<User, 'name' | 'university' | 'course' | 'semester' | 'default_daily_minutes'>>) =>
-    request<{ user: User }>(`/auth/me?today=${encodeURIComponent(localTodayIso())}`, {
-      method: 'PATCH',
-      body: JSON.stringify(input),
-    }),
+  updateProfile: async (input: Partial<Pick<User, 'name' | 'university' | 'course' | 'semester' | 'default_daily_minutes'>>) => {
+    const res = await request<{ user: User; session_token?: string }>(
+      `/auth/me?today=${encodeURIComponent(localTodayIso())}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+    if (res.session_token) setStoredSessionToken(res.session_token);
+    return res;
+  },
 
-  // AI status
+  // Health & AI status
+  checkHealth: async (signal?: AbortSignal): Promise<{ status: string; database: string }> => {
+    const res = await fetch(`${API_PREFIX}/health`, { credentials: 'include', signal, cache: 'no-store' });
+    if (!res.ok) throw new Error(`Health check failed (${res.status})`);
+    return (await res.json()) as { status: string; database: string };
+  },
   getAiStatus: () => request<OllamaStatus>('/ai/status'),
 
   // Subjects & syllabus
@@ -544,8 +605,10 @@ export const api = {
       const fd = new FormData();
       fd.append('file', file);
       const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/syllabus/upload-preview');
+      xhr.open('POST', `${API_PREFIX}/syllabus/upload-preview`);
       xhr.withCredentials = true;
+      const token = getStoredSessionToken();
+      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
       xhr.upload.onprogress = (evt) => {
         if (evt.lengthComputable && onProgress) {
           onProgress(Math.round((evt.loaded / evt.total) * 100));
@@ -721,9 +784,18 @@ export const api = {
       '/availability',
     ),
   restoreWorkspace: (input: {
+    today?: string;
     default_daily_minutes: number;
     overrides: Array<{ date: string; minutes: number }>;
     subjects: Subject[];
+    allocations?: Array<{
+      subject_name: string;
+      chapter_title: string;
+      date: string;
+      minutes: number;
+      completed: boolean;
+    }>;
+    revision_days?: Array<{ date: string; subject: string; note: string }>;
     recent_sessions: Array<{
       chapter_title: string;
       subject_name: string;
@@ -745,6 +817,7 @@ export const api = {
       subjects: Subject[];
       availability: { default_daily_minutes: number; overrides: Array<{ date: string; minutes: number }> };
       plan: PlanResponse;
+      progress?: ProgressResponse;
     }>('/workspace/restore', { method: 'POST', body: JSON.stringify(input) }),
   updateAvailability: (input: {
     default_daily_minutes?: number;
@@ -753,6 +826,20 @@ export const api = {
   }) => request('/availability', { method: 'PUT', body: JSON.stringify(input) }),
 
   getPlan: () => request<PlanResponse>(`/plan?today=${encodeURIComponent(localTodayIso())}`),
+  aiPreviewPlan: (
+    from_date?: string,
+    subject_ids?: number[],
+    options?: { prioritized_chapter_ids?: number[]; exam_dates?: Record<number, string> },
+  ) =>
+    request<PlanPreviewResponse>(`/plan/ai-preview?today=${encodeURIComponent(localTodayIso())}`, {
+      method: 'POST',
+      body: JSON.stringify({
+        from_date: from_date || localTodayIso(),
+        ...(subject_ids ? { subject_ids } : {}),
+        ...(options?.prioritized_chapter_ids ? { prioritized_chapter_ids: options.prioritized_chapter_ids } : {}),
+        ...(options?.exam_dates ? { exam_dates: options.exam_dates } : {}),
+      }),
+    }),
   previewPlan: (
     from_date?: string,
     subject_ids?: number[],
@@ -770,15 +857,24 @@ export const api = {
   commitPlan: (
     from_date?: string,
     subject_ids?: number[],
-    options?: { prioritized_chapter_ids?: number[]; exam_dates?: Record<number, string> },
+    options?: {
+      prioritized_chapter_ids?: number[];
+      exam_dates?: Record<number, string>;
+      proposed_allocations?: PlanPreviewResponse['proposed_allocations'];
+      revision_days?: Array<{ date: string; subject: string; note: string }>;
+    },
   ) =>
-    request<{ committed: boolean; plan: PlanResponse }>(`/plan/commit?today=${encodeURIComponent(localTodayIso())}`, {
+    request<{ committed: boolean; plan: PlanResponse; progress?: ProgressResponse }>(
+      `/plan/commit?today=${encodeURIComponent(localTodayIso())}`,
+      {
       method: 'POST',
       body: JSON.stringify({
         from_date: from_date || localTodayIso(),
         ...(subject_ids ? { subject_ids } : {}),
         ...(options?.prioritized_chapter_ids ? { prioritized_chapter_ids: options.prioritized_chapter_ids } : {}),
         ...(options?.exam_dates ? { exam_dates: options.exam_dates } : {}),
+        ...(options?.proposed_allocations ? { proposed_allocations: options.proposed_allocations } : {}),
+        ...(options?.revision_days ? { revision_days: options.revision_days } : {}),
       }),
     }),
   toggleAllocation: (id: number, completed: boolean) =>

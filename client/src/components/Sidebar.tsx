@@ -63,7 +63,7 @@ export function Sidebar({
         aria-label="Main navigation"
       >
         <div className="brand">
-          <CompassLogo size={42} />
+          <CompassLogo size={56} />
           <div className="brand-name">StudyQuest</div>
           <div className="brand-tagline">Plan. Study. Achieve.</div>
         </div>
