@@ -1,6 +1,6 @@
 # StudyQuest
 
-A local-first, responsive university study planner built with **React + TypeScript**, **Python FastAPI**, **SQLite**, and optional **local Ollama (Qwen)** AI assistance.
+A responsive university study planner built with **React + TypeScript**, **Python FastAPI**, **SQLite**, and optional **local Ollama (Qwen)** AI assistance.
 
 ## Features
 
